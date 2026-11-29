@@ -11,8 +11,8 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-    SetDisplayConfig,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, POINTL, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::{
@@ -700,28 +700,45 @@ impl DisplayTopologyLease {
             journal: None,
         };
         if lease.path.exists() {
-            let metadata = std::fs::metadata(&lease.path)
-                .map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
-            if metadata.len() > MAX_JOURNAL_BYTES * 4 {
-                return Err(invalid("显示拓扑恢复记录过大，未修改屏幕"));
+            let parsed = std::fs::metadata(&lease.path).ok().and_then(|meta| {
+                (meta.len() <= MAX_JOURNAL_BYTES * 4)
+                    .then(|| std::fs::read(&lease.path).ok())
+                    .flatten()
+                    .and_then(|bytes| serde_json::from_slice::<TopologyJournal>(&bytes).ok())
+            });
+            if let Some(journal) = parsed {
+                let owner_alive = process::process_session_id(journal.owner_pid).ok()
+                    == Some(journal.windows_session)
+                    && matches!(
+                        (journal.owner_started, process_started(journal.owner_pid)),
+                        (Some(expected), Ok(actual)) if expected == actual
+                    );
+                if owner_alive {
+                    return Err(invalid("另一桌面代理仍持有显示拓扑恢复记录，未修改屏幕"));
+                }
+                if journal.version == JOURNAL_VERSION && journal.windows_session == session {
+                    lease.journal = Some(journal);
+                    if lease.restore().is_err() {
+                        // Adapter LUIDs may have changed after a driver reset or unplug;
+                        // fall back to extend topology so stale state does not brick future runs.
+                        // SAFETY: null slices with SDC_TOPOLOGY_EXTEND use Windows' active
+                        // extend database.
+                        unsafe {
+                            SetDisplayConfig(
+                                None,
+                                None,
+                                SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
+                            );
+                        }
+                        lease.journal = None;
+                        let _ = remove_journal(&lease.path);
+                    }
+                } else {
+                    let _ = remove_journal(&lease.path);
+                }
+            } else {
+                let _ = remove_journal(&lease.path);
             }
-            let bytes =
-                std::fs::read(&lease.path).map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
-            let journal: TopologyJournal = serde_json::from_slice(&bytes)
-                .map_err(|_| invalid("显示拓扑恢复记录损坏，未修改屏幕"))?;
-            if journal.version != JOURNAL_VERSION || journal.windows_session != session {
-                return Err(invalid("显示拓扑恢复记录不属于当前 Windows 会话或版本"));
-            }
-            if process::process_session_id(journal.owner_pid).ok() == Some(journal.windows_session)
-                && matches!(
-                    (journal.owner_started, process_started(journal.owner_pid)),
-                    (Some(expected), Ok(actual)) if expected == actual
-                )
-            {
-                return Err(invalid("另一桌面代理仍持有显示拓扑恢复记录，未修改屏幕"));
-            }
-            lease.journal = Some(journal);
-            lease.restore()?;
         }
         Ok(lease)
     }
