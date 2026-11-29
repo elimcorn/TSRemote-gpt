@@ -29,7 +29,12 @@ pub(super) fn matching_mode(
             .max(1);
             let aspect_bucket = (cross * 200) / denom;
             let area_diff = mode_area.abs_diff(target_area);
-            (too_small, aspect_bucket, area_diff, m.refresh_hz.abs_diff(hz))
+            (
+                too_small,
+                aspect_bucket,
+                area_diff,
+                m.refresh_hz.abs_diff(hz),
+            )
         })
     })
 }

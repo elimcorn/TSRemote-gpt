@@ -700,8 +700,8 @@ impl DisplayTopologyLease {
             journal: None,
         };
         if lease.path.exists() {
-            let metadata =
-                std::fs::metadata(&lease.path).map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
+            let metadata = std::fs::metadata(&lease.path)
+                .map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
             if metadata.len() > MAX_JOURNAL_BYTES * 4 {
                 return Err(invalid("显示拓扑恢复记录过大，未修改屏幕"));
             }
@@ -747,7 +747,9 @@ impl DisplayTopologyLease {
         };
         let virtual_paths: Vec<_> = paths.iter().copied().filter(is_virtual_path).collect();
         if virtual_paths.is_empty() {
-            return Err(invalid("Windows 显示拓扑中未找到活动的虚拟屏，未禁用物理屏"));
+            return Err(invalid(
+                "Windows 显示拓扑中未找到活动的虚拟屏，未禁用物理屏",
+            ));
         }
         if virtual_paths.len() == paths.len() {
             // Only virtual displays are currently active; nothing physical to disable.

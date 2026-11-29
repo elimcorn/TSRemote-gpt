@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 use tsremote_capture::ALL_DISPLAYS;
 use tsremote_ipc::agent::AgentMessage;
-use tsremote_platform::display_mode::{
-    self, DisplayMode, DisplayModeLease, DisplayTopologyLease,
-};
+use tsremote_platform::display_mode::{self, DisplayMode, DisplayModeLease, DisplayTopologyLease};
 use tsremote_platform::power::SleepGuard;
 use tsremote_protocol::message::{
     DesktopConfigure, DesktopMode, DesktopState, HostDevicesConfigure, HostDevicesState,

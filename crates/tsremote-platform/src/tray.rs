@@ -235,7 +235,9 @@ fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -
         wake,
         installed: false,
     };
-    let tip: Vec<u16> = "TS Remote · 双击打开主界面，右键退出".encode_utf16().collect();
+    let tip: Vec<u16> = "TS Remote · 双击打开主界面，右键退出"
+        .encode_utf16()
+        .collect();
     state.notify.szTip[..tip.len()].copy_from_slice(&tip);
     // SAFETY: menu is owned here; all labels are static terminated strings.
     unsafe {

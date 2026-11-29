@@ -473,9 +473,10 @@ fn share(
                                             only_virtual = true;
                                         }
                                         Err(reason) => {
-                                            let _ = notices.send(
-                                                AgentMessage::DesktopSettingsFailed { reason },
-                                            );
+                                            let _ =
+                                                notices.send(AgentMessage::DesktopSettingsFailed {
+                                                    reason,
+                                                });
                                         }
                                     }
                                 } else {
