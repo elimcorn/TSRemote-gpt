@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::{PlatformError, Result};
 
@@ -200,8 +200,11 @@ fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -
         )
     }
     .map_err(PlatformError::win32("create notification window"))?;
-    // SAFETY: the stock application icon is shared and must not be destroyed.
-    let stock_icon = match unsafe { LoadIconW(None, IDI_APPLICATION) } {
+    // SAFETY: resource ID 1 is the embedded TS Remote icon when running inside
+    // `tsremote.exe`; fallback stock icon is shared and must not be destroyed.
+    let tray_icon = unsafe { LoadIconW(Some(module), PCWSTR(1 as *const u16)) }
+        .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) });
+    let stock_icon = match tray_icon {
         Ok(icon) => icon,
         Err(error) => {
             // SAFETY: this is the newly created worker-owned hidden window.
