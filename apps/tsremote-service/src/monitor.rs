@@ -123,11 +123,7 @@ async fn reclaim_session_virtual_monitors(shared: Arc<Shared>) {
 /// ordinary user process and cannot restart a display device. The agent is
 /// asked to refresh its list twice, because Windows enumerates the new monitor
 /// asynchronously. Returns `true` when the driver change succeeded.
-async fn configure_virtual_monitors(
-    shared: Arc<Shared>,
-    local_id: u64,
-    task: VirtualTask,
-) -> bool {
+async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: VirtualTask) -> bool {
     use tsremote_protocol::message::{HostDisplayConfigure, VirtualDisplayInstallResult};
     let authorized = display_change_authorized(&shared, local_id);
     let result = if !authorized {
