@@ -70,7 +70,7 @@ impl Default for Preferences {
             overlay_opacity: 0.18,
             overlay_color: [0, 0, 0, 255],
             close_to_tray: true,
-            stop_background_on_exit: true,
+            stop_background_on_exit: false,
         }
     }
 }

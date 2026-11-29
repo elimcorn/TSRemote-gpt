@@ -152,17 +152,12 @@ impl eframe::App for StartingWindow {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::Quit => {
-                    self.stop_background = self.app.as_ref().map_or_else(
-                        || {
-                            settings::Preferences::load(self.instance.as_deref())
-                                .map(|p| p.stop_background_on_exit)
-                                .unwrap_or(true)
-                        },
-                        |app| app.stop_background_on_exit(),
-                    );
+                    // Never show a Windows UAC administrator prompt when exiting
+                    // from the tray; only stop an unprivileged user daemon.
+                    crate::local::stop_user_background(self.instance.as_deref());
+                    self.stop_background = false;
                     self.quitting = true;
                     self.app = None;
-                    self.stop_background_now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -181,7 +176,7 @@ impl eframe::App for StartingWindow {
                     || {
                         settings::Preferences::load(self.instance.as_deref())
                             .map(|p| p.stop_background_on_exit)
-                            .unwrap_or(true)
+                            .unwrap_or(false)
                     },
                     |app| app.stop_background_on_exit(),
                 );
@@ -266,6 +261,11 @@ pub fn run_with_background(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("icon_32x32.rgba").to_vec(),
+                width: 32,
+                height: 32,
+            }))
             .with_visible(!background)
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([900.0, 600.0]),

@@ -193,7 +193,7 @@ pub struct Quality {
 
 impl Quality {
     /// The choices offered in the window.
-    pub const PRESETS: [(&'static str, Quality); 4] = [
+    pub const PRESETS: [(&'static str, Quality); 5] = [
         (
             "自动（高清）",
             Quality {
@@ -224,6 +224,14 @@ impl Quality {
                 max_width: 1920,
                 fps: 60,
                 bitrate_kbps: 8000,
+            },
+        ),
+        (
+            "流畅 · 0.35 MB/s",
+            Quality {
+                max_width: 1280,
+                fps: 60,
+                bitrate_kbps: 2800,
             },
         ),
     ];
