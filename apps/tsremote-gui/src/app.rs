@@ -1550,7 +1550,10 @@ impl App {
         } else if picture_pressed && response.hovered() {
             self.keyboard_released = false;
             response.request_focus();
-        } else if !popup_open && !self.keyboard_released && !ui.ctx().wants_keyboard_input() {
+        } else if !popup_open
+            && !self.keyboard_released
+            && (response.has_focus() || !ui.ctx().egui_wants_keyboard_input())
+        {
             response.request_focus();
         }
         let released = ui.input_mut(|input| {
