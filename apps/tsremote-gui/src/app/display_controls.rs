@@ -16,15 +16,20 @@ pub(super) fn matching_mode(
     hz: u32,
 ) -> Option<DesktopMode> {
     mode_for_resolution(modes, target.0, target.1, hz).or_else(|| {
-        // Prefer aspect ratio, then area, so unsupported laptop modes use the
-        // closest real mode rather than stretching a differently shaped screen.
+        // Avoid falling back to tiny legacy modes (e.g. 800x600 for 2160x1440)
+        // merely because 4:3 is numerically closer to 3:2 than 16:9.
+        let target_area = u64::from(target.0) * u64::from(target.1);
         modes.iter().copied().min_by_key(|m| {
+            let mode_area = u64::from(m.width) * u64::from(m.height);
+            let too_small = mode_area.saturating_mul(4) < target_area;
             let cross = (u64::from(m.width) * u64::from(target.1))
                 .abs_diff(u64::from(target.0) * u64::from(m.height));
-            let aspect = cross * 1_000_000 / (u64::from(m.height) * u64::from(target.1)).max(1);
-            let area = (u64::from(m.width) * u64::from(m.height))
-                .abs_diff(u64::from(target.0) * u64::from(target.1));
-            (aspect, area, m.refresh_hz.abs_diff(hz))
+            let denom = (u64::from(m.width) * u64::from(target.1)
+                + u64::from(target.0) * u64::from(m.height))
+            .max(1);
+            let aspect_bucket = (cross * 200) / denom;
+            let area_diff = mode_area.abs_diff(target_area);
+            (too_small, aspect_bucket, area_diff, m.refresh_hz.abs_diff(hz))
         })
     })
 }
@@ -253,10 +258,24 @@ impl App {
         })
     }
 
+    fn active_display(&self, viewing: &Viewing) -> u8 {
+        if viewing.wanted_display == VideoRequest::ALL_DISPLAYS || self.borrowed_view {
+            self.selected_display.unwrap_or(0)
+        } else {
+            viewing.wanted_display
+        }
+    }
+
     pub(super) fn sync_local_display(&mut self, ctx: &egui::Context, viewing: &Viewing) {
-        // Only the monitor that was explicitly set to follow changes; the
-        // other monitors of the same device keep their own resolution.
-        if self.follow_local_display != Some((viewing.local_id, viewing.wanted_display)) {
+        let display = self.active_display(viewing);
+        // Only the monitors explicitly set to follow change; other monitors of
+        // the same device keep their own resolution.
+        if !self
+            .follow_local_display
+            .get(&(viewing.local_id, display))
+            .copied()
+            .unwrap_or(false)
+        {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -275,38 +294,40 @@ impl App {
         }
         let state = self.backend.read(|m| {
             m.desktop_states
-                .get(&(viewing.local_id, viewing.wanted_display))
+                .get(&(viewing.local_id, display))
                 .cloned()
                 .or_else(|| {
                     m.desktop_state
                         .as_ref()
-                        .filter(|(id, s)| {
-                            *id == viewing.local_id && s.display == viewing.wanted_display
-                        })
+                        .filter(|(id, s)| *id == viewing.local_id && s.display == display)
                         .map(|(_, s)| s.clone())
                 })
         });
         let Some(state) = state else {
             return;
         };
-        let key = (viewing.local_id, viewing.wanted_display, target.0, target.1);
+        let key = (viewing.local_id, display, target.0, target.1);
         if (state.current.width, state.current.height) == target {
             // The monitor already has this computer's size.
             if self.follow_attempt == Some(key) {
                 self.follow_attempt = None;
+            }
+            if self.virtual_mode_requested == Some(key) {
+                self.virtual_mode_requested = None;
             }
             return;
         }
         if self.follow_attempt == Some(key) {
             return;
         }
-        self.follow_attempt = Some(key);
         if let Some(mode) = mode_for_resolution(
             &state.supported,
             target.0,
             target.1,
             state.current.refresh_hz,
         ) {
+            self.follow_attempt = Some(key);
+            self.virtual_mode_requested = None;
             self.backend.send(Command::ConfigureDesktop {
                 local_id: viewing.local_id,
                 display: state.display,
@@ -316,7 +337,11 @@ impl App {
             });
             return;
         }
-        if self.remote_target_is_virtual(viewing.local_id, viewing.wanted_display) {
+        if self.remote_target_is_virtual(viewing.local_id, display) {
+            if self.virtual_mode_requested == Some(key) {
+                return;
+            }
+            self.virtual_mode_requested = Some(key);
             // The driver only offers the resolutions it was installed with.
             // Ask the controlled computer to add this exact one, then apply it
             // on a later frame once the refreshed list arrives.
@@ -338,6 +363,7 @@ impl App {
             );
             return;
         }
+        self.follow_attempt = Some(key);
         let Some(mode) = matching_mode(&state.supported, target, state.current.refresh_hz) else {
             return;
         };
@@ -360,13 +386,14 @@ impl App {
     }
 
     pub(super) fn desktop_controls(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
+        let active_display = self.active_display(viewing);
         ui.strong("被控端显示设置");
         if viewing.displays.len() > 1 {
             ui.label("选择被控显示屏");
             for (index, display) in viewing.displays.iter().enumerate() {
                 if ui
                     .radio(
-                        viewing.wanted_display as usize == index,
+                        active_display as usize == index,
                         format!(
                             "显示屏 {} · {}×{}{}",
                             index + 1,
@@ -384,14 +411,12 @@ impl App {
         }
         let state = self.backend.read(|m| {
             m.desktop_states
-                .get(&(viewing.local_id, viewing.wanted_display))
+                .get(&(viewing.local_id, active_display))
                 .cloned()
                 .or_else(|| {
                     m.desktop_state
                         .as_ref()
-                        .filter(|(id, s)| {
-                            *id == viewing.local_id && s.display == viewing.wanted_display
-                        })
+                        .filter(|(id, s)| *id == viewing.local_id && s.display == active_display)
                         .map(|(_, s)| s.clone())
                 })
         });
@@ -406,11 +431,16 @@ impl App {
             state.current.width, state.current.height, state.current.refresh_hz
         ));
         let mode = desktop_mode_picker(ui, &state.supported, state.current);
-        let following =
-            self.follow_local_display == Some((viewing.local_id, viewing.wanted_display));
+        let following = self
+            .follow_local_display
+            .get(&(viewing.local_id, active_display))
+            .copied()
+            .unwrap_or(false);
         if mode.is_some() && following {
-            self.follow_local_display = None;
+            self.follow_local_display
+                .insert((viewing.local_id, active_display), false);
             self.follow_attempt = None;
+            self.virtual_mode_requested = None;
             self.follow_candidate = None;
         }
         let mut follow = following;
@@ -419,9 +449,10 @@ impl App {
             .on_hover_text("只作用于当前这块被控显示屏；切换显示屏不会影响其它屏幕。")
             .changed()
         {
-            self.follow_local_display =
-                follow.then_some((viewing.local_id, viewing.wanted_display));
+            self.follow_local_display
+                .insert((viewing.local_id, active_display), follow);
             self.follow_attempt = None;
+            self.virtual_mode_requested = None;
             self.follow_candidate = None;
         }
         ui.small("这里修改被控端实际屏幕；只列出该屏幕支持的模式。");
@@ -438,9 +469,11 @@ impl App {
             .clicked();
         if restore {
             if following {
-                self.follow_local_display = None;
+                self.follow_local_display
+                    .insert((viewing.local_id, active_display), false);
             }
             self.follow_attempt = None;
+            self.virtual_mode_requested = None;
         }
         if sleep_changed || restore || mode.is_some() {
             self.release_remote_input(viewing.local_id);
@@ -507,6 +540,29 @@ impl App {
                     disable_virtual_display: false,
                 },
             });
+        }
+        let only_virtual = self.backend.read(|m| {
+            m.host_display_state
+                .as_ref()
+                .is_some_and(|(id, state)| *id == viewing.local_id && state.only_virtual)
+        });
+        let mut only_virtual_checked = only_virtual;
+        if ui
+            .checkbox(
+                &mut only_virtual_checked,
+                "仅使用虚拟屏（关闭物理屏，退出时恢复）",
+            )
+            .on_hover_text(
+                "开启后将先保存物理屏拓扑再仅保留虚拟屏活动；关闭或退出远控时会先恢复物理屏。",
+            )
+            .changed()
+        {
+            self.host_display_command(
+                viewing.local_id,
+                tsremote_protocol::message::HostDisplayAction::OnlyVirtual {
+                    enabled: only_virtual_checked,
+                },
+            );
         }
         let Some(state) = state else {
             ui.small("等待被控端报告虚拟屏状态；安装结果会显示在通知中。");
@@ -634,7 +690,7 @@ mod tests {
         app.viewed = Some(7);
         app.tab = Tab::Screen;
         // Display 1 follows this window; display 0 must stay untouched.
-        app.follow_local_display = Some((7, 1));
+        app.follow_local_display.insert((7, 1), true);
         app.follow_candidate = Some(((2160, 1440), Instant::now() - Duration::from_secs(2)));
         let other = Viewing {
             wanted_display: 0,
@@ -657,7 +713,7 @@ mod tests {
         let mut app = App::new(backend, None, None, Preferences::default());
         app.viewed = Some(7);
         app.tab = Tab::Screen;
-        app.follow_local_display = Some((7, 1));
+        app.follow_local_display.insert((7, 1), true);
         app.follow_candidate = Some(((2160, 1440), Instant::now() - Duration::from_secs(2)));
         app.sync_local_display(&follow_context(), &viewing);
         let mut requested = None;

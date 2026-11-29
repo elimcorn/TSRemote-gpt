@@ -41,6 +41,60 @@ enum VirtualTask {
     Mode(u32, u32),
 }
 
+async fn reclaim_session_virtual_monitors(shared: Arc<Shared>) {
+    let count = shared.session_virtual_monitors.swap(0, Ordering::SeqCst);
+    if count == 0 {
+        return;
+    }
+    // Wait briefly for the agent's StopCapture -> DesktopSettings::finish to
+    // restore physical displays via SetDisplayConfig before removing virtual ones.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    if lock(&shared.capture_target).is_some() {
+        shared
+            .session_virtual_monitors
+            .fetch_add(count, Ordering::SeqCst);
+        return;
+    }
+    if shared
+        .virtual_display_installing
+        .swap(true, Ordering::SeqCst)
+    {
+        shared
+            .session_virtual_monitors
+            .fetch_add(count, Ordering::SeqCst);
+        return;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        for _ in 0..count {
+            if tsremote_platform::virtual_display::active_display_names().is_empty() {
+                break;
+            }
+            if let Err(err) = tsremote_platform::virtual_display::set_monitor_count(false) {
+                tracing::warn!(%err, "failed to reclaim session virtual display");
+                break;
+            }
+        }
+    })
+    .await;
+    shared
+        .virtual_display_installing
+        .store(false, Ordering::SeqCst);
+    if result.is_ok() {
+        let _ = shared.agent_cmd.send(ServiceMessage::ConfigureHostDisplay {
+            request: tsremote_protocol::message::HostDisplayConfigure {
+                action: tsremote_protocol::message::HostDisplayAction::Refresh,
+            },
+        });
+        let _ = shared.agent_cmd.send(ServiceMessage::ConfigureHostDevices {
+            request: tsremote_protocol::message::HostDevicesConfigure {
+                mute_speakers: None,
+                virtual_display: None,
+                disable_virtual_display: false,
+            },
+        });
+    }
+}
+
 /// Adds or removes one virtual monitor, or offers one exact mode to the driver.
 ///
 /// The driver reads its settings when the adapter starts, so this runs in the
@@ -59,8 +113,31 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
     {
         Err("被控端已有一个虚拟屏任务，请稍后刷新。".to_owned())
     } else {
+        let before_count = tsremote_platform::virtual_display::active_display_names().len();
         let result = tokio::task::spawn_blocking(move || match task {
-            VirtualTask::Count(add) => tsremote_platform::virtual_display::set_monitor_count(add),
+            VirtualTask::Count(add) => {
+                let message = tsremote_platform::virtual_display::set_monitor_count(add)?;
+                if !add {
+                    // Verify Windows actually removed/disabled the virtual display.
+                    let mut current = tsremote_platform::virtual_display::active_display_names();
+                    for _ in 0..8 {
+                        if (message.contains("0 个") && current.is_empty())
+                            || (!message.contains("0 个") && current.len() < before_count)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                        current = tsremote_platform::virtual_display::active_display_names();
+                    }
+                    if message.contains("0 个") && !current.is_empty() {
+                        return Err(format!(
+                            "虚拟屏配置文件已更新，但 Windows 仍保留了虚拟显示设备（{}）；请检查设备管理器。",
+                            current.join("、")
+                        ));
+                    }
+                }
+                Ok(message)
+            }
             VirtualTask::Mode(width, height) => {
                 tsremote_platform::virtual_display::ensure_mode(width, height)
             }
@@ -71,17 +148,41 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
             .virtual_display_installing
             .store(false, Ordering::SeqCst);
         if result.is_ok() {
-            let refresh = || ServiceMessage::ConfigureHostDisplay {
+            match task {
+                VirtualTask::Count(true) => {
+                    shared
+                        .session_virtual_monitors
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                VirtualTask::Count(false) => {
+                    let _ = shared.session_virtual_monitors.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
+                VirtualTask::Mode(..) => {}
+            }
+            let refresh_display = || ServiceMessage::ConfigureHostDisplay {
                 request: HostDisplayConfigure {
                     action: tsremote_protocol::message::HostDisplayAction::Refresh,
                 },
             };
-            let _ = shared.agent_cmd.send(refresh());
+            let refresh_devices = || ServiceMessage::ConfigureHostDevices {
+                request: tsremote_protocol::message::HostDevicesConfigure {
+                    mute_speakers: None,
+                    virtual_display: None,
+                    disable_virtual_display: false,
+                },
+            };
+            let _ = shared.agent_cmd.send(refresh_display());
+            let _ = shared.agent_cmd.send(refresh_devices());
             let commands = shared.agent_cmd.clone();
             tokio::spawn(async move {
                 for delay in [2u64, 6] {
                     tokio::time::sleep(Duration::from_secs(delay)).await;
-                    let _ = commands.send(refresh());
+                    let _ = commands.send(refresh_display());
+                    let _ = commands.send(refresh_devices());
                 }
             });
         }
@@ -127,6 +228,11 @@ async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
                     mute_speakers: None,
                     virtual_display: None,
                     disable_virtual_display: false,
+                },
+            });
+            let _ = shared.agent_cmd.send(ServiceMessage::ConfigureHostDisplay {
+                request: tsremote_protocol::message::HostDisplayConfigure {
+                    action: tsremote_protocol::message::HostDisplayAction::Refresh,
                 },
             });
             // Driver arrival is asynchronous. Refresh again after Windows has
@@ -243,6 +349,7 @@ pub(crate) async fn forward_session_events(
                         };
                         if was_target {
                             tracing::info!(session = local_id, "screen sharing ended");
+                            tokio::spawn(reclaim_session_virtual_monitors(shared.clone()));
                         }
                         SessionEvent::VideoStopped { local_id }
                     }
@@ -367,6 +474,39 @@ pub(crate) async fn forward_session_events(
                                 ));
                                 continue;
                             }
+                            tsremote_protocol::message::HostDisplayAction::OnlyVirtual {
+                                enabled: true,
+                            } if tsremote_platform::virtual_display::active_display_names()
+                                .is_empty() =>
+                            {
+                                let shared = shared.clone();
+                                tokio::spawn(async move {
+                                    configure_virtual_monitors(
+                                        shared.clone(),
+                                        local_id,
+                                        VirtualTask::Count(true),
+                                    )
+                                    .await;
+                                    for _ in 0..10 {
+                                        if !tsremote_platform::virtual_display::active_display_names()
+                                            .is_empty()
+                                        {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                    }
+                                    let _ = shared.capture_fence.with_owner(
+                                        &shared.capture_target,
+                                        local_id,
+                                        || {
+                                            let _ = shared.agent_cmd.send(
+                                                ServiceMessage::ConfigureHostDisplay { request },
+                                            );
+                                        },
+                                    );
+                                });
+                                continue;
+                            }
                             _ => {}
                         }
                         let accepted = shared.agent_connected.load(Ordering::SeqCst)
@@ -481,6 +621,25 @@ pub(crate) async fn forward_session_events(
                     SessionEvent::Paired { .. } => shared.emit(Event::TrustChanged),
                     SessionEvent::Updated { session } if session.state.is_closed() => {
                         lock(&shared.session_paths).remove(&session.local_id);
+                        let was_target = {
+                            let mut target = lock(&shared.capture_target);
+                            let matches = target.is_some_and(|(id, _)| id == session.local_id);
+                            if matches {
+                                *target = None;
+                                let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
+                                if shared.audio_on.swap(false, Ordering::SeqCst) {
+                                    let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                                }
+                            }
+                            matches
+                        };
+                        if was_target {
+                            tracing::info!(
+                                session = session.local_id,
+                                "session closed; releasing capture and virtual displays"
+                            );
+                            tokio::spawn(reclaim_session_virtual_monitors(shared.clone()));
+                        }
                     }
                     _ => {}
                 }

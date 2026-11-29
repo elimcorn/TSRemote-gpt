@@ -583,7 +583,8 @@ async fn connect(
     // known, and by the address being connected to otherwise.
     if code.is_none() {
         let existing = shared.manager.sessions().into_iter().find(|s| {
-            s.direction == Direction::Outgoing
+            !s.state.is_closed()
+                && s.direction == Direction::Outgoing
                 && s.purpose == SessionPurpose::INTERACTIVE.name()
                 && (resolved.expected.is_some_and(|id| id == s.peer_device_id)
                     || s.remote_addr == Some(resolved.remote))

@@ -50,12 +50,15 @@ pub fn enable_dpi_awareness() {
 fn is_extended(vk: u16) -> bool {
     matches!(
         vk,
-        0x21..=0x28 // Page Up/Down, End, Home, arrows
+        0x03 // Ctrl+Break (VK_CANCEL)
+            | 0x21..=0x28 // Page Up/Down, End, Home, arrows
+            | 0x2C // PrintScreen
             | 0x2D | 0x2E // Insert, Delete
             | 0x5B..=0x5D // Windows keys, Menu
             | 0x6F // numeric keypad divide
             | 0x90 // Num Lock
             | 0xA3 | 0xA5 // right Ctrl, right Alt
+            | 0xA6..=0xB7 // browser and media keys
     )
 }
 

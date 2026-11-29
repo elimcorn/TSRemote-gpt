@@ -573,3 +573,21 @@ Turning the physical displays off and back on needs `SetDisplayConfig` with a
 crash-safe topology journal; a failed restore would leave the controlled
 computer with a dark screen, so it is not added in this round. The background
 also still uses the stock tray icon because the program embeds no icon resource.
+
+## 14. 2026-11-29 — 9-item bugfix & virtual-display topology round
+
+Implemented in source (compilation and Windows tests are `BLOCKED` on this macOS host without `cargo`/`rustc`):
+
+1. **Keyboard & clipboard:** Extended `is_extended` and scan-code population in `tsremote-input` / `tsremote-platform/src/keyboard.rs`; fixed `TextWatcher::snapshot`/`poll_with` to clear `synced` on empty/non-text clipboards; fixed `screen_tab` so pending remote clipboard updates are applied before paste and empty/non-text local clipboards no longer block `Ctrl+V` on the remote desktop.
+2. **Virtual display resolution auto-config & closest-mode fallback:** Fixed `sync_local_display` (`virtual_mode_requested` separated from `follow_attempt`) so `ConfigureDesktop` runs after `EnsureVirtualMode` refreshes the mode list; fixed `matching_mode` so `2160×1440` does not fall back to `800×600`.
+3. **Per-display follow-local resolution:** Changed `follow_local_display` to `HashMap<(u64, u8), bool>` keyed per `(session, display)` with explicit `active_display` resolution.
+4. **Immediate disconnect on exit:** Added `StopVideo` + `Disconnect` on `RemoteWorkspace` `close_requested`, `App::drop`, and `Backend` `closing` teardown.
+5. **Tray icon & service exit lifecycle:** Added `hInstance` + `RETRY_TIMER` fallback in `tray.rs` with `"打开主界面"` / `"退出软件"` menu items; updated `local::stop_background` to send `Request::Shutdown` over the control pipe before stopping any running SCM service; handled `stop_background` even when quitting during startup.
+6. **Virtual display add/remove flows:** Updated `virtual-display-monitors.ps1` to disable `Root\MttVDD` when count reaches 0 and re-enable when adding from 0; verified removal in `monitor.rs` and refreshed both `HostDisplayState` and `HostDevicesState`.
+7. **Single-row top toolbar:** Tightened `floating.rs` toolbar spacing, height, and `.truncate()` on peer name so narrow windows stay single-line.
+8. **Only-virtual-display mode with snapshot restore:** Added `DisplayTopologyLease` (`QueryDisplayConfig` / `SetDisplayConfig` + crash-safe `topology-restore-session-{session}.json`) in `display_mode.rs`, wired into `DesktopSettings`, `screen.rs`, and `display_controls.rs` so physical displays are always restored before virtual displays are turned off.
+9. **Auto-reclaim virtual displays on session end:** Tracked `session_virtual_monitors` in `tsremote-service` (`state.rs`, `daemon.rs`, `monitor.rs`) and reclaimed them after `StopCapture` / session close / timeout restores physical displays.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| `cargo check --workspace` / `cargo test` | BLOCKED | macOS host has no `cargo`/`rustc` toolchain and cannot compile/run Windows-only `windows-rs` crates; must be run on Windows 10/11 x64. |

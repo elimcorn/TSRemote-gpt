@@ -5,8 +5,16 @@
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{FILETIME, POINTL};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    SetDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, POINTL, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::{
     CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODE_DISPLAY_FIXED_OUTPUT,
     DEVMODE_DISPLAY_ORIENTATION, DEVMODE_FIELD_FLAGS, DEVMODEW, DEVMODEW_0_1,
@@ -539,6 +547,267 @@ impl DisplayModeLease {
 impl Drop for DisplayModeLease {
     fn drop(&mut self) {
         // A failed restore retains the crash record for the next startup.
+        let _ = self.restore();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TopologyJournal {
+    version: u32,
+    windows_session: u32,
+    owner_pid: u32,
+    #[serde(default)]
+    owner_started: Option<u64>,
+    paths_b64: String,
+    modes_b64: String,
+}
+
+fn encode_structs<T: Copy>(items: &[T]) -> String {
+    let byte_len = std::mem::size_of_val(items);
+    // SAFETY: `items` is a contiguous slice of POD Win32 display-config structs.
+    let bytes = unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), byte_len) };
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn decode_structs<T: Copy + Default>(encoded: &str) -> Result<Vec<T>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("显示拓扑恢复记录编码损坏"))?;
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size == 0 || bytes.is_empty() || !bytes.len().is_multiple_of(elem_size) {
+        return Err(invalid("显示拓扑恢复记录长度无效"));
+    }
+    let count = bytes.len() / elem_size;
+    let mut out = vec![T::default(); count];
+    // SAFETY: `out` is a freshly allocated, aligned buffer of `count * elem_size` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    Ok(out)
+}
+
+fn query_active_topology() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    for _ in 0..4 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: output counts are valid mutable locals.
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if status != WIN32_ERROR(0) {
+            return Err(invalid(format!(
+                "无法查询 Windows 显示拓扑大小（错误 {}）",
+                status.0
+            )));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        // SAFETY: buffers match the queried counts.
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != WIN32_ERROR(0) {
+            return Err(invalid(format!(
+                "无法读取 Windows 显示拓扑（错误 {}）",
+                status.0
+            )));
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
+    }
+    Err(invalid("读取 Windows 显示拓扑重试次数过多"))
+}
+
+fn source_gdi_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut info = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        },
+        viewGdiDeviceName: [0; 32],
+    };
+    // SAFETY: `info.header` is initialized with the exact struct size and type.
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+    if status != 0 {
+        return None;
+    }
+    let len = info
+        .viewGdiDeviceName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.viewGdiDeviceName.len());
+    Some(String::from_utf16_lossy(&info.viewGdiDeviceName[..len]))
+}
+
+fn save_topology_journal(path: &Path, journal: &TopologyJournal) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("显示拓扑恢复记录目录无效"))?;
+    std::fs::create_dir_all(parent).map_err(PlatformError::io("创建显示拓扑恢复记录目录"))?;
+    let temporary = path.with_extension(format!("{}.tmp", process::current_process_id()));
+    let bytes = serde_json::to_vec(journal).map_err(|_| invalid("无法编码显示拓扑恢复记录"))?;
+    {
+        use std::io::Write;
+        let mut file =
+            std::fs::File::create(&temporary).map_err(PlatformError::io("创建显示拓扑恢复记录"))?;
+        file.write_all(&bytes)
+            .map_err(PlatformError::io("写入显示拓扑恢复记录"))?;
+        file.sync_all()
+            .map_err(PlatformError::io("保存显示拓扑恢复记录"))?;
+    }
+    let source = to_wide(&temporary)?;
+    let destination = to_wide(path)?;
+    // SAFETY: both paths are NUL-terminated owned buffers.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(PlatformError::win32("替换显示拓扑恢复记录"))
+}
+
+/// Crash-safe snapshot of Windows' full active display topology for
+/// "only virtual display" mode. Physical displays are always restored before
+/// any virtual display is disabled or removed.
+pub struct DisplayTopologyLease {
+    path: PathBuf,
+    session: u32,
+    journal: Option<TopologyJournal>,
+}
+
+impl DisplayTopologyLease {
+    pub fn new(journal_dir: PathBuf) -> Result<Self> {
+        let session = process::current_session_id()?;
+        let path = journal_dir.join(format!("topology-restore-session-{session}.json"));
+        let mut lease = Self {
+            path,
+            session,
+            journal: None,
+        };
+        if lease.path.exists() {
+            let metadata =
+                std::fs::metadata(&lease.path).map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
+            if metadata.len() > MAX_JOURNAL_BYTES * 4 {
+                return Err(invalid("显示拓扑恢复记录过大，未修改屏幕"));
+            }
+            let bytes =
+                std::fs::read(&lease.path).map_err(PlatformError::io("读取显示拓扑恢复记录"))?;
+            let journal: TopologyJournal = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("显示拓扑恢复记录损坏，未修改屏幕"))?;
+            if journal.version != JOURNAL_VERSION || journal.windows_session != session {
+                return Err(invalid("显示拓扑恢复记录不属于当前 Windows 会话或版本"));
+            }
+            if process::process_session_id(journal.owner_pid).ok() == Some(journal.windows_session)
+                && matches!(
+                    (journal.owner_started, process_started(journal.owner_pid)),
+                    (Some(expected), Ok(actual)) if expected == actual
+                )
+            {
+                return Err(invalid("另一桌面代理仍持有显示拓扑恢复记录，未修改屏幕"));
+            }
+            lease.journal = Some(journal);
+            lease.restore()?;
+        }
+        Ok(lease)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    pub fn enter_only_virtual(&mut self, virtual_devices: &[String]) -> Result<()> {
+        if self.journal.is_some() {
+            return Ok(());
+        }
+        if virtual_devices.is_empty() {
+            return Err(invalid("当前没有活动虚拟屏，无法切换为仅虚拟屏"));
+        }
+        let (paths, modes) = query_active_topology()?;
+        let is_virtual_path = |path: &DISPLAYCONFIG_PATH_INFO| {
+            source_gdi_name(path).is_some_and(|name| {
+                virtual_devices
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(&name))
+            })
+        };
+        let virtual_paths: Vec<_> = paths.iter().copied().filter(is_virtual_path).collect();
+        if virtual_paths.is_empty() {
+            return Err(invalid("Windows 显示拓扑中未找到活动的虚拟屏，未禁用物理屏"));
+        }
+        if virtual_paths.len() == paths.len() {
+            // Only virtual displays are currently active; nothing physical to disable.
+            return Ok(());
+        }
+        let journal = TopologyJournal {
+            version: JOURNAL_VERSION,
+            windows_session: self.session,
+            owner_pid: process::current_process_id(),
+            owner_started: Some(process_started(process::current_process_id())?),
+            paths_b64: encode_structs(&paths),
+            modes_b64: encode_structs(&modes),
+        };
+        save_topology_journal(&self.path, &journal)?;
+        // SAFETY: `virtual_paths` and `modes` come directly from QueryDisplayConfig.
+        let status = unsafe {
+            SetDisplayConfig(
+                Some(&virtual_paths),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if status != 0 {
+            let _ = remove_journal(&self.path);
+            return Err(invalid(format!(
+                "无法切换到仅虚拟屏模式（SetDisplayConfig 错误 {status}），原物理屏保持不变"
+            )));
+        }
+        self.journal = Some(journal);
+        Ok(())
+    }
+
+    pub fn restore(&mut self) -> Result<()> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let paths: Vec<DISPLAYCONFIG_PATH_INFO> = decode_structs(&journal.paths_b64)?;
+        let modes: Vec<DISPLAYCONFIG_MODE_INFO> = decode_structs(&journal.modes_b64)?;
+        // SAFETY: `paths` and `modes` were captured from QueryDisplayConfig before
+        // entering only-virtual mode.
+        let status = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if status != 0 {
+            return Err(invalid(format!(
+                "Windows 恢复原物理屏拓扑失败（错误 {status}），已保留虚拟屏以免黑屏"
+            )));
+        }
+        remove_journal(&self.path)?;
+        self.journal = None;
+        Ok(())
+    }
+}
+
+impl Drop for DisplayTopologyLease {
+    fn drop(&mut self) {
         let _ = self.restore();
     }
 }

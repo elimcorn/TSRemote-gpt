@@ -145,7 +145,40 @@ pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> 
     if instance.is_some() {
         return Ok("隔离实例不修改 Windows 服务。".to_owned());
     }
-    elevated(&["service", "stop"], "已停止被控后台。")
+    // First ask any running daemon (including user/console-mode services) to
+    // shut down cleanly over the local control pipe.
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        let _ = runtime.block_on(async {
+            if let Ok(client) = tsremote_ipc::client::ControlClient::connect(
+                &tsremote_core::paths::control_pipe_name(None),
+                Duration::from_millis(800),
+            )
+            .await
+            {
+                let _ = client
+                    .call(
+                        tsremote_ipc::control::Request::Shutdown,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        });
+    }
+    // If an installed Windows SCM service is still running, stop it via UAC.
+    if let Ok(status) = tsremote_platform::service::query(tsremote_core::version::SERVICE_NAME)
+        && matches!(
+            status.state,
+            tsremote_platform::service::RunState::Running
+                | tsremote_platform::service::RunState::StartPending
+                | tsremote_platform::service::RunState::ContinuePending
+        )
+    {
+        return elevated(&["service", "stop"], "已停止被控后台。");
+    }
+    Ok("已停止被控后台。".to_owned())
 }
 
 /// Installs TS Remote as a Windows service (UAC prompt). With `firewall`,

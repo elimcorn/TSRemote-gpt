@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 use tsremote_capture::ALL_DISPLAYS;
 use tsremote_ipc::agent::AgentMessage;
-use tsremote_platform::display_mode::{self, DisplayMode, DisplayModeLease};
+use tsremote_platform::display_mode::{
+    self, DisplayMode, DisplayModeLease, DisplayTopologyLease,
+};
 use tsremote_platform::power::SleepGuard;
 use tsremote_protocol::message::{
     DesktopConfigure, DesktopMode, DesktopState, HostDevicesConfigure, HostDevicesState,
@@ -25,6 +27,7 @@ fn wire(mode: DisplayMode) -> DesktopMode {
 
 pub(crate) struct DesktopSettings {
     lease: Result<DisplayModeLease, String>,
+    topology: Result<DisplayTopologyLease, String>,
     sleep: Option<SleepGuard>,
     prevent_sleep: bool,
     lock_on_end: bool,
@@ -33,12 +36,17 @@ pub(crate) struct DesktopSettings {
 
 impl DesktopSettings {
     pub(crate) fn new(journal_dir: PathBuf) -> Self {
-        let lease = DisplayModeLease::new(journal_dir).map_err(|error| error.to_string());
+        let lease = DisplayModeLease::new(journal_dir.clone()).map_err(|error| error.to_string());
         if let Err(reason) = &lease {
             tracing::warn!(%reason, "cannot recover temporary display mode");
         }
+        let topology = DisplayTopologyLease::new(journal_dir).map_err(|error| error.to_string());
+        if let Err(reason) = &topology {
+            tracing::warn!(%reason, "cannot recover display topology");
+        }
         Self {
             lease,
+            topology,
             sleep: None,
             prevent_sleep: false,
             lock_on_end: false,
@@ -75,6 +83,27 @@ impl DesktopSettings {
         self.report_host_devices(notices);
     }
 
+    pub(crate) fn enter_only_virtual(&mut self, virtual_devices: &[String]) -> Result<(), String> {
+        let topology = self.topology.as_mut().map_err(|error| error.clone())?;
+        topology
+            .enter_only_virtual(virtual_devices)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn exit_only_virtual(
+        &mut self,
+        notices: &UnboundedSender<AgentMessage>,
+    ) -> Result<(), String> {
+        if let Ok(topology) = &mut self.topology
+            && let Err(error) = topology.restore()
+        {
+            let reason = error.to_string();
+            Self::failure(notices, &reason);
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore(&mut self, notices: &UnboundedSender<AgentMessage>) {
         if let Ok(lease) = &mut self.lease
             && let Err(reason) = lease.restore()
@@ -92,6 +121,9 @@ impl DesktopSettings {
         notices: &UnboundedSender<AgentMessage>,
         lock: impl FnOnce() -> tsremote_platform::Result<()>,
     ) {
+        // Restore physical displays BEFORE any display mode restore or virtual
+        // display teardown so the controlled computer never ends up black-screened.
+        let _ = self.exit_only_virtual(notices);
         self.restore(notices);
         if let Err(reason) = self.restore_speakers() {
             Self::failure(
@@ -297,6 +329,7 @@ mod tests {
     fn isolated_settings() -> DesktopSettings {
         DesktopSettings {
             lease: Err("no display lease in policy-only tests".into()),
+            topology: Err("no topology lease in policy-only tests".into()),
             sleep: None,
             prevent_sleep: false,
             lock_on_end: false,

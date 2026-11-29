@@ -7,8 +7,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
@@ -159,8 +160,13 @@ thread_local! {
 }
 
 fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<State> {
+    // SAFETY: querying the current executable module handle has no preconditions.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map(|h| HINSTANCE(h.0))
+        .unwrap_or_default();
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
+        hInstance: module,
         lpszClassName: w!("TSRemoteNotificationWindow"),
         ..Default::default()
     };
@@ -189,7 +195,7 @@ fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -
             0,
             None,
             None,
-            None,
+            Some(module),
             None,
         )
     }
@@ -229,19 +235,22 @@ fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -
         wake,
         installed: false,
     };
-    let tip: Vec<u16> = "TS Remote · 双击显示，右键退出".encode_utf16().collect();
+    let tip: Vec<u16> = "TS Remote · 双击打开主界面，右键退出".encode_utf16().collect();
     state.notify.szTip[..tip.len()].copy_from_slice(&tip);
     // SAFETY: menu is owned here; all labels are static terminated strings.
     unsafe {
-        AppendMenuW(menu, MF_STRING, SHOW, w!("显示 TS Remote"))
+        AppendMenuW(menu, MF_STRING, SHOW, w!("打开主界面"))
             .map_err(PlatformError::win32("add notification menu item"))?;
-        AppendMenuW(menu, MF_STRING, QUIT, w!("退出"))
+        AppendMenuW(menu, MF_STRING, QUIT, w!("退出软件"))
             .map_err(PlatformError::win32("add notification menu item"))?;
     }
     if !state.install() {
-        return Err(PlatformError::Service(
-            "Windows notification area is unavailable".to_owned(),
-        ));
+        // Explorer's notification area may not be ready yet (e.g. at logon);
+        // retry via timer instead of failing tray creation permanently.
+        // SAFETY: hwnd is a live worker-owned window.
+        unsafe {
+            SetTimer(Some(hwnd), RETRY_TIMER, 2000, None);
+        }
     }
     Ok(state)
 }

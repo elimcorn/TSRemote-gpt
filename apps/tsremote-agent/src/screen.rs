@@ -454,19 +454,36 @@ fn share(
                         HostDisplayAction::Refresh => {}
                         HostDisplayAction::OnlyVirtual { enabled } => {
                             if enabled {
+                                let virtual_devices =
+                                    tsremote_platform::virtual_display::active_display_names();
                                 if let Some(target) = host_display_state(true)
                                     .targets
                                     .into_iter()
                                     .find(|target| target.is_virtual && target.index.is_some())
                                 {
-                                    params.display = u32::from(target.index.unwrap());
-                                    only_virtual = true;
+                                    match desktop.enter_only_virtual(&virtual_devices) {
+                                        Ok(()) => {
+                                            let index = host_display_state(true)
+                                                .targets
+                                                .into_iter()
+                                                .find(|t| t.is_virtual && t.index.is_some())
+                                                .and_then(|t| t.index)
+                                                .unwrap_or_else(|| target.index.unwrap());
+                                            params.display = u32::from(index);
+                                            only_virtual = true;
+                                        }
+                                        Err(reason) => {
+                                            let _ = notices.send(
+                                                AgentMessage::DesktopSettingsFailed { reason },
+                                            );
+                                        }
+                                    }
                                 } else {
                                     let _ = notices.send(AgentMessage::DesktopSettingsFailed {
                                         reason: "当前没有活动虚拟屏，无法切换为仅虚拟屏。".into(),
                                     });
                                 }
-                            } else {
+                            } else if desktop.exit_only_virtual(notices).is_ok() {
                                 only_virtual = false;
                                 params.display = tsremote_capture::ALL_DISPLAYS;
                             }
@@ -517,6 +534,7 @@ fn share(
                         );
                         params.display = tsremote_capture::ALL_DISPLAYS;
                         only_virtual = false;
+                        let _ = desktop.exit_only_virtual(notices);
                         desktop.restore(notices);
                     }
                     // Any topology action invalidates DXGI duplication and

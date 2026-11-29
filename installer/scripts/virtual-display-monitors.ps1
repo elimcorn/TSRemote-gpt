@@ -55,7 +55,7 @@ try {
     }
     $current = 0
     if (-not [int]::TryParse($node.InnerText.Trim(), [ref]$current)) { $current = 1 }
-    if ($current -lt 1) { $current = 1 }
+    if ($current -lt 0) { $current = 0 }
     if ($Action -eq 'mode') {
         # The driver only offers the resolutions written to its settings file.
         # Add the exact mode the controlling device needs, keep every existing
@@ -70,9 +70,12 @@ try {
         }
         $existing = $false
         foreach ($entry in $resolutions.SelectNodes('resolution')) {
+            $wNode = $entry.SelectSingleNode('width')
+            $hNode = $entry.SelectSingleNode('height')
+            if (-not $wNode -or -not $hNode) { continue }
             $w = 0; $h = 0
-            [void][int]::TryParse($entry.SelectSingleNode('width').InnerText.Trim(), [ref]$w)
-            [void][int]::TryParse($entry.SelectSingleNode('height').InnerText.Trim(), [ref]$h)
+            [void][int]::TryParse($wNode.InnerText.Trim(), [ref]$w)
+            [void][int]::TryParse($hNode.InnerText.Trim(), [ref]$h)
             if ($w -eq $Width -and $h -eq $Height) { $existing = $true }
         }
         if (-not $existing) {
@@ -108,11 +111,23 @@ try {
         throw 'The virtual display device is not present; repair the driver on this computer first.'
     }
     foreach ($device in $devices) {
+        if ($target -eq 0) {
+            Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+            continue
+        }
         $done = $false
-        try {
-            & "$env:WINDIR\System32\pnputil.exe" /restart-device "$($device.InstanceId)" | Out-Null
-            $done = $LASTEXITCODE -eq 0
-        } catch { $done = $false }
+        if ($device.Status -ne 'OK') {
+            try {
+                Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+                $done = $true
+            } catch { $done = $false }
+        }
+        if (-not $done) {
+            try {
+                & "$env:WINDIR\System32\pnputil.exe" /restart-device "$($device.InstanceId)" | Out-Null
+                $done = $LASTEXITCODE -eq 0
+            } catch { $done = $false }
+        }
         if (-not $done) {
             try {
                 Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop

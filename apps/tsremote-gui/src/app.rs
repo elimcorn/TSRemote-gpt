@@ -329,10 +329,11 @@ pub struct App {
     control_center_open: bool,
     keyboard_released: bool,
     ball_position: Option<egui::Pos2>,
-    /// The remote monitor whose mode follows this window's own screen, as
-    /// `(session, display)`. Other monitors keep their own resolution.
-    follow_local_display: Option<(u64, u8)>,
+    /// Per-display follow-local-resolution flags keyed by `(session, display)`.
+    /// Each remote monitor keeps its own setting independently.
+    follow_local_display: std::collections::HashMap<(u64, u8), bool>,
     follow_attempt: Option<(u64, u8, u32, u32)>,
+    virtual_mode_requested: Option<(u64, u8, u32, u32)>,
     follow_candidate: Option<((u32, u32), Instant)>,
     show_network: bool,
     small_window: bool,
@@ -448,8 +449,9 @@ impl App {
             control_center_open: false,
             keyboard_released: false,
             ball_position: None,
-            follow_local_display: None,
+            follow_local_display: std::collections::HashMap::new(),
             follow_attempt: None,
+            virtual_mode_requested: None,
             follow_candidate: None,
             show_network: false,
             small_window: false,
@@ -1332,7 +1334,9 @@ impl App {
     fn exit_remote(&mut self, ctx: &egui::Context, local_id: u64) {
         self.stop_microphone(local_id);
         self.control_center_open = false;
-        self.follow_local_display = None;
+        self.follow_local_display.clear();
+        self.follow_attempt = None;
+        self.virtual_mode_requested = None;
         self.release_remote_input(local_id);
         if !self.borrowed_view {
             self.display_windows.clear();
@@ -1592,25 +1596,7 @@ impl App {
             let watcher = self
                 .clipboard
                 .get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
-            // The local clipboard can change while another window has focus,
-            // before this watcher exists. Explicit paste always snapshots it
-            // and queues the text BEFORE the physical Ctrl+V/Shift+Insert.
-            if native_paste || window_paste.is_some() {
-                self.pending_clipboard = None;
-                let _ = self.backend.take_remote_clipboard();
-                let copied = window_paste
-                    .map(Some)
-                    .map(Ok)
-                    .unwrap_or_else(|| watcher.snapshot());
-                match copied.and_then(clipboard_text_for_paste) {
-                    Ok(text) => self.backend.send(Command::Clipboard { local_id, text }),
-                    Err(error) => {
-                        paste_blocked = true;
-                        self.backend
-                            .notify(false, format!("读取粘贴内容失败，请重试：{error}"));
-                    }
-                }
-            } else if let Some(text) = self.backend.take_remote_clipboard() {
+            if let Some(text) = self.backend.take_remote_clipboard() {
                 self.pending_clipboard = Some((text, Instant::now()));
             }
             if let Some((text, at)) = &self.pending_clipboard {
@@ -1630,7 +1616,34 @@ impl App {
                     Err(_) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
                 }
             }
-            if self.pending_clipboard.is_none()
+            // The local clipboard can change while another window has focus,
+            // before this watcher exists. Explicit paste snapshots it and
+            // queues text BEFORE the physical Ctrl+V/Shift+Insert, unless the
+            // remote side just sent an update that hasn't settled locally yet.
+            if (native_paste || window_paste.is_some()) && self.pending_clipboard.is_none() {
+                if let Some(text) = window_paste {
+                    if let Ok(text) = clipboard_text_for_paste(Some(text)) {
+                        self.backend.send(Command::Clipboard { local_id, text });
+                    }
+                } else {
+                    match watcher.snapshot() {
+                        Ok(Some(text)) => {
+                            if let Ok(text) = clipboard_text_for_paste(Some(text)) {
+                                self.backend.send(Command::Clipboard { local_id, text });
+                            }
+                        }
+                        Ok(None) => {
+                            // Local clipboard is empty or holds non-text (e.g. image/file on remote).
+                            // Do not block Ctrl+V from reaching the remote desktop.
+                        }
+                        Err(error) => {
+                            paste_blocked = true;
+                            self.backend
+                                .notify(false, format!("读取粘贴内容失败，请重试：{error}"));
+                        }
+                    }
+                }
+            } else if self.pending_clipboard.is_none()
                 && let Some(text) = watcher.try_poll()
             {
                 self.backend.send(Command::Clipboard { local_id, text });
@@ -1842,6 +1855,7 @@ impl Drop for App {
             self.release_remote_input(local_id);
             if !self.borrowed_view {
                 self.backend.send(Command::StopVideo { local_id });
+                self.backend.send(Command::Disconnect { local_id });
             }
         } else {
             let _ = self.keyboard.release();

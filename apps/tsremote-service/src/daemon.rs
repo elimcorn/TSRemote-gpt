@@ -313,6 +313,7 @@ impl Daemon {
             capture_target: Mutex::new(None),
             capture_fence: crate::state::CaptureFence::default(),
             virtual_display_installing: AtomicBool::new(false),
+            session_virtual_monitors: std::sync::atomic::AtomicU32::new(0),
         });
         tracing::info!(
             version = tsremote_core::version::VERSION,

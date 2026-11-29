@@ -1,7 +1,7 @@
 //! State shared by the tasks of the daemon.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -156,6 +156,9 @@ pub(crate) struct Shared {
     pub capture_target: Mutex<Option<(u64, VideoRequest)>>,
     pub capture_fence: CaptureFence,
     pub virtual_display_installing: AtomicBool,
+    /// Number of virtual monitors added during the active remote session(s),
+    /// reclaimed automatically once the last viewer disconnects.
+    pub session_virtual_monitors: AtomicU32,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

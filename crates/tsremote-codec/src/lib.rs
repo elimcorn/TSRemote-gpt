@@ -38,7 +38,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
+    eAVEncH264VProfile_Base,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -190,8 +191,12 @@ enum Output {
     StreamChange,
 }
 
-/// Pulls one output sample from a transform.
-fn process_output(transform: &IMFTransform) -> Result<Output> {
+/// Pulls one output sample from a transform, reusing a cached sample/buffer
+/// when the transform does not allocate its own output samples.
+fn process_output_cached(
+    transform: &IMFTransform,
+    cache: &mut Option<(IMFSample, IMFMediaBuffer, u32)>,
+) -> Result<Output> {
     // SAFETY: the output structure owns the sample for the duration of the
     // call and is taken apart again afterwards, whatever the result.
     unsafe {
@@ -202,13 +207,19 @@ fn process_output(transform: &IMFTransform) -> Result<Output> {
         let sample = if provides {
             None
         } else {
-            let sample = MFCreateSample().map_err(mf("MFCreateSample"))?;
-            let buffer = MFCreateMemoryBuffer(info.cbSize.max(64 * 1024))
-                .map_err(mf("MFCreateMemoryBuffer"))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(mf("IMFSample::AddBuffer"))?;
-            Some(sample)
+            let needed = info.cbSize.max(64 * 1024);
+            let can_reuse = cache.as_ref().is_some_and(|(_, _, cap)| *cap >= needed);
+            if !can_reuse {
+                let sample = MFCreateSample().map_err(mf("MFCreateSample"))?;
+                let buffer = MFCreateMemoryBuffer(needed).map_err(mf("MFCreateMemoryBuffer"))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(mf("IMFSample::AddBuffer"))?;
+                *cache = Some((sample, buffer, needed));
+            }
+            let (sample, buffer, _) = cache.as_ref().expect("cache populated");
+            let _ = buffer.SetCurrentLength(0);
+            Some(sample.clone())
         };
         let mut output = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -229,6 +240,12 @@ fn process_output(transform: &IMFTransform) -> Result<Output> {
             Err(e) => Err(mf("IMFTransform::ProcessOutput")(e)),
         }
     }
+}
+
+/// Pulls one output sample from a transform.
+fn process_output(transform: &IMFTransform) -> Result<Output> {
+    let mut unused = None;
+    process_output_cached(transform, &mut unused)
 }
 
 fn begin_streaming(transform: &IMFTransform) {
@@ -293,6 +310,7 @@ pub struct H264Encoder {
     asynchronous: Option<hardware::AsyncTransform>,
     activation: Option<hardware::Activation>,
     name: String,
+    output_cache: Option<(IMFSample, IMFMediaBuffer, u32)>,
 }
 
 impl H264Encoder {
@@ -367,12 +385,19 @@ impl H264Encoder {
         // unconstrained VBR active. That creates large bursts even with an
         // otherwise idle network. CBR is supported by the software encoder
         // and certified hardware; the output media type supplies the target.
-        if !set_property(
+        let rate_ok = set_property(
             &api,
             &CODECAPI_AVEncCommonRateControlMode,
             VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
             "rate control",
-        ) {
+        ) || (activation.is_some()
+            && set_property(
+                &api,
+                &CODECAPI_AVEncCommonRateControlMode,
+                VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+                "rate control (LowDelayVBR)",
+            ));
+        if !rate_ok {
             return Err(CodecError::Unavailable(
                 "the encoder does not accept low-latency CBR".into(),
             ));
@@ -395,7 +420,7 @@ impl H264Encoder {
         set_property(
             &api,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            VARIANT::from(33u32),
+            VARIANT::from(15u32),
             "real-time encoding complexity",
         );
         set_property(
@@ -440,6 +465,7 @@ impl H264Encoder {
             asynchronous,
             activation,
             name,
+            output_cache: None,
         })
     }
 
@@ -551,7 +577,7 @@ impl H264Encoder {
 
         let mut frames = Vec::new();
         loop {
-            match process_output(&self.transform)? {
+            match process_output_cached(&self.transform, &mut self.output_cache)? {
                 Output::Sample(sample) => {
                     let data = sample_bytes(&sample)?;
                     // SAFETY: plain COM call.
@@ -618,6 +644,7 @@ pub struct H264Decoder {
     asynchronous: Option<hardware::AsyncTransform>,
     activation: Option<hardware::Activation>,
     name: String,
+    output_cache: Option<(IMFSample, IMFMediaBuffer, u32)>,
 }
 
 impl H264Decoder {
@@ -707,6 +734,7 @@ impl H264Decoder {
             asynchronous,
             activation,
             name,
+            output_cache: None,
         };
         decoder.select_output_type()?;
         begin_streaming(&decoder.transform);
@@ -798,7 +826,7 @@ impl H264Decoder {
 
     fn drain(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<()> {
         loop {
-            match process_output(&self.transform)? {
+            match process_output_cached(&self.transform, &mut self.output_cache)? {
                 Output::NeedMoreInput => return Ok(()),
                 value => self.take_output(value, frames)?,
             }
@@ -830,7 +858,8 @@ impl H264Decoder {
             Output::StreamChange => {
                 self.select_output_type()?;
                 if self.asynchronous.is_some() {
-                    self.take_output(process_output(&self.transform)?, frames)?;
+                    let output = process_output_cached(&self.transform, &mut self.output_cache)?;
+                    self.take_output(output, frames)?;
                 }
             }
         }

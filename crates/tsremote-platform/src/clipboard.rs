@@ -255,9 +255,7 @@ impl TextWatcher {
         // A writer may replace the clipboard as soon as our read closes it.
         // Keeping the earlier sequence makes that replacement observable.
         self.seen = seen;
-        if let Some(text) = &text {
-            self.synced = Some(text.clone());
-        }
+        self.synced = text.clone();
         Ok(text)
     }
 
@@ -270,7 +268,10 @@ impl TextWatcher {
         // A busy clipboard must not consume this change: retry the same
         // sequence after the other program has closed it.
         self.seen = now;
-        let text = text?;
+        let Some(text) = text else {
+            self.synced = None;
+            return None;
+        };
         // Text the other device already has is not sent again. This also
         // ends the exchange when both ends happen to share one clipboard.
         if text.is_empty() || self.synced.as_deref() == Some(text.as_str()) {

@@ -81,6 +81,17 @@ impl App {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                     workspace.deactivate(&ctx);
+                    for tab in &mut workspace.tabs {
+                        let local_id = tab.app.viewed.or_else(|| {
+                            tab.app.backend.read(|m| m.viewing.as_ref().map(|v| v.local_id))
+                        });
+                        if let Some(local_id) = local_id {
+                            tab.app.release_remote_input(local_id);
+                            tab.app.stop_microphone(local_id);
+                            tab.app.backend.send(Command::StopVideo { local_id });
+                            tab.app.backend.send(Command::Disconnect { local_id });
+                        }
+                    }
                     return;
                 }
                 if workspace.focus_requested {
@@ -208,7 +219,11 @@ impl RemoteWorkspace {
         }
         // Closing a device tab ends its session, not only its picture.
         if let Some(tab) = self.tabs.get(index)
-            && let Some(local_id) = tab.app.viewed
+            && let Some(local_id) = tab.app.viewed.or_else(|| {
+                tab.app
+                    .backend
+                    .read(|m| m.viewing.as_ref().map(|v| v.local_id))
+            })
         {
             tab.app.backend.send(Command::StopVideo { local_id });
             tab.app.backend.send(Command::Disconnect { local_id });

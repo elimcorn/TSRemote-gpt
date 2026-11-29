@@ -132,15 +132,16 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(250, 252, 255))
-                    .inner_margin(8)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_width((screen.width() - 16.0).max(200.0));
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.horizontal(|ui| {
                             // Monitor tabs share this row with the controls, so
                             // the picture has exactly one line of chrome.
-                            let tabs_width = (ui.available_width() - 330.0).max(160.0);
+                            let tabs_width = (ui.available_width() - 360.0).max(120.0);
                             ui.allocate_ui_with_layout(
-                                egui::vec2(tabs_width, 34.0),
+                                egui::vec2(tabs_width, 28.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     // Fill the reserved width so many monitors
@@ -158,7 +159,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized([112.0, 30.0], egui::Button::new("控制中心 ▾"))
+                                        .add_sized([96.0, 26.0], egui::Button::new("控制中心 ▾"))
                                         .clicked()
                                     {
                                         self.control_center_open = !self.control_center_open;
@@ -185,10 +186,13 @@ impl App {
                                     {
                                         self.exit_remote(ctx, viewing.local_id);
                                     }
-                                    ui.label(
-                                        RichText::new(&viewing.peer)
-                                            .strong()
-                                            .color(Color32::from_rgb(35, 45, 60)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&viewing.peer)
+                                                .strong()
+                                                .color(Color32::from_rgb(35, 45, 60)),
+                                        )
+                                        .truncate(),
                                     );
                                 },
                             );

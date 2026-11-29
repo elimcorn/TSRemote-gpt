@@ -152,10 +152,14 @@ impl eframe::App for StartingWindow {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::Quit => {
-                    self.stop_background = self
-                        .app
-                        .as_ref()
-                        .is_some_and(|app| app.stop_background_on_exit());
+                    self.stop_background = self.app.as_ref().map_or_else(
+                        || {
+                            settings::Preferences::load(self.instance.as_deref())
+                                .map(|p| p.stop_background_on_exit)
+                                .unwrap_or(true)
+                        },
+                        |app| app.stop_background_on_exit(),
+                    );
                     self.quitting = true;
                     self.app = None;
                     self.stop_background_now();
@@ -173,10 +177,14 @@ impl eframe::App for StartingWindow {
             } else {
                 // The window is really closing: stop the background first, so
                 // the device cannot be controlled afterwards.
-                self.stop_background = self
-                    .app
-                    .as_ref()
-                    .is_some_and(|app| app.stop_background_on_exit());
+                self.stop_background = self.app.as_ref().map_or_else(
+                    || {
+                        settings::Preferences::load(self.instance.as_deref())
+                            .map(|p| p.stop_background_on_exit)
+                            .unwrap_or(true)
+                    },
+                    |app| app.stop_background_on_exit(),
+                );
                 self.stop_background_now();
             }
         }

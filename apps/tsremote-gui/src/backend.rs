@@ -2784,7 +2784,7 @@ async fn run(
                     // Polls are a fallback when an event was missed during a
                     // pipe reconnection. Only a known Closed state ends a view.
                     let mut state = lock(&model);
-                    if state.virtual_display_install_started.is_some_and(|at| at.elapsed() > Duration::from_secs(240)) {
+                    if state.virtual_display_install_started.is_some_and(|at| at.elapsed() > Duration::from_secs(185)) {
                         state.virtual_display_install_started = None;
                         state.virtual_display_installing = None;
                         state.notice = Some(Notice { ok: false, text: "被控端尚未报告虚拟屏安装结果，请在被控端核对安装日志后重试。".into() });
@@ -2932,6 +2932,16 @@ async fn run(
                 drain_and_stop_view(&client, &input_tx, &input_task, viewed),
             )
             .await;
+            if let Some(local_id) = viewed {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    client.call(
+                        Request::Disconnect { local_id },
+                        Duration::from_millis(1500),
+                    ),
+                )
+                .await;
+            }
         }
         cancel_input(&input_task).await;
         microphone_task.abort();

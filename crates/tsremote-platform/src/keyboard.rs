@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
@@ -510,12 +510,17 @@ fn replay_local_keys(keys: &[KeyEvent]) {
         return;
     }
     let input = |key: &KeyEvent| {
+        // SAFETY: no preconditions.
+        let scan = unsafe { MapVirtualKeyW(u32::from(key.vk), MAPVK_VK_TO_VSC) } as u16;
         let mut flags = if key.down {
             KEYBD_EVENT_FLAGS(0)
         } else {
             KEYEVENTF_KEYUP
         };
-        if matches!(key.vk, 0xa3 | 0xa5) {
+        if matches!(
+            key.vk,
+            0x03 | 0x21..=0x28 | 0x2c..=0x2e | 0x5b..=0x5d | 0x6f | 0x90 | 0xa3 | 0xa5 | 0xa6..=0xb7
+        ) {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         INPUT {
@@ -523,6 +528,7 @@ fn replay_local_keys(keys: &[KeyEvent]) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(key.vk),
+                    wScan: scan,
                     dwFlags: flags,
                     dwExtraInfo: LOCAL_REPLAY_MARKER,
                     ..Default::default()
