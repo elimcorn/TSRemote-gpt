@@ -151,7 +151,7 @@ pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> 
         .enable_all()
         .build()
     {
-        let _ = runtime.block_on(async {
+        runtime.block_on(async {
             if let Ok(client) = tsremote_ipc::client::ControlClient::connect(
                 &tsremote_core::paths::control_pipe_name(None),
                 Duration::from_millis(800),
