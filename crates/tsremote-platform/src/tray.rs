@@ -202,7 +202,7 @@ fn prepare(events: mpsc::Sender<TrayEvent>, wake: Arc<dyn Fn() + Send + Sync>) -
     .map_err(PlatformError::win32("create notification window"))?;
     // SAFETY: resource ID 1 is the embedded TS Remote icon when running inside
     // `tsremote.exe`; fallback stock icon is shared and must not be destroyed.
-    let tray_icon = unsafe { LoadIconW(Some(module), PCWSTR(1 as *const u16)) }
+    let tray_icon = unsafe { LoadIconW(Some(module), PCWSTR(std::ptr::without_provenance(1))) }
         .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) });
     let stock_icon = match tray_icon {
         Ok(icon) => icon,
