@@ -56,6 +56,12 @@ try {
     $current = 0
     if (-not [int]::TryParse($node.InnerText.Trim(), [ref]$current)) { $current = 1 }
     if ($current -lt 0) { $current = 0 }
+    $devices = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop |
+        Where-Object { $_.HardwareID -contains 'Root\MttVDD' })
+    if ($devices.Count -eq 0) {
+        throw 'The virtual display device is not present; repair the driver on this computer first.'
+    }
+    $anyEnabled = @($devices | Where-Object { $_.Status -eq 'OK' }).Count -gt 0
     if ($Action -eq 'mode') {
         # The driver only offers the resolutions written to its settings file.
         # Add the exact mode the controlling device needs, keep every existing
@@ -94,10 +100,16 @@ try {
         $written = $true
         $target = $current
     } else {
-        $target = if ($Action -eq 'add') { $current + 1 } else { $current - 1 }
-        if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }
-        if ($target -lt 0) { $target = 0 }
-        if ($target -eq $current) { throw "The virtual display driver already has $current monitor(s)." }
+        $activeCurrent = if ($anyEnabled) { $current } else { 0 }
+        if ($Action -eq 'add') {
+            $target = $activeCurrent + 1
+            if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }
+        } else {
+            if (-not $anyEnabled -and $current -eq 0) {
+                throw 'The virtual display driver already has 0 monitor(s).'
+            }
+            $target = [Math]::Max(0, $activeCurrent - 1)
+        }
         $node.InnerText = [string]$target
         $document.Save($settings)
         $written = $true
@@ -105,11 +117,6 @@ try {
 
     # The count is read when the adapter starts, so restart every virtual
     # adapter instance that is present on this computer.
-    $devices = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop |
-        Where-Object { $_.HardwareID -contains 'Root\MttVDD' })
-    if ($devices.Count -eq 0) {
-        throw 'The virtual display device is not present; repair the driver on this computer first.'
-    }
     foreach ($device in $devices) {
         if ($target -eq 0) {
             Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
