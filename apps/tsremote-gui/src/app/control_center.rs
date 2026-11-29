@@ -492,12 +492,12 @@ impl App {
                 self.preferences.overlay_color = [color.r(), color.g(), color.b(), 255];
                 self.save_preferences();
             }
-            if ui.small_button("黑色").clicked() {
+            if ui.small_button("自动互补").clicked() {
                 self.preferences.overlay_color = [0, 0, 0, 255];
                 self.save_preferences();
             }
         });
-        ui.small("默认黑色；点击色块可选择颜色。");
+        ui.small("默认跟随背景互补色；点击色块可固定颜色。");
         if ui
             .add(
                 egui::Slider::new(&mut self.preferences.overlay_opacity, 0.08..=1.0)

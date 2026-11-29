@@ -320,6 +320,9 @@ impl App {
         self.shared_texture.get_or_insert_with(|| {
             std::sync::Arc::new(std::sync::Mutex::new(self.texture.clone()))
         });
+        self.shared_picture_samples.get_or_insert_with(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(self.picture_samples.clone()))
+        });
         self.selected_display
             .get_or_insert(viewing.wanted_display.min(254));
         let mut app = App::new(
@@ -335,6 +338,8 @@ impl App {
         app.selected_display = Some(display);
         app.shared_texture = self.shared_texture.clone();
         app.texture = self.texture.clone();
+        app.shared_picture_samples = self.shared_picture_samples.clone();
+        app.picture_samples = self.picture_samples.clone();
         app.sound = false;
         app.control = self.control;
         self.display_windows.push(DisplayWindow {
@@ -346,6 +351,10 @@ impl App {
         if viewing.wanted_display != VideoRequest::ALL_DISPLAYS {
             self.texture = None;
             if let Some(shared) = &self.shared_texture {
+                *shared.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            self.picture_samples = None;
+            if let Some(shared) = &self.shared_picture_samples {
                 *shared.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
             self.backend.send(Command::SelectDisplay {
