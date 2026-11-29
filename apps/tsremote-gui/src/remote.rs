@@ -1001,7 +1001,9 @@ impl InputMapper {
         if !self.keys.contains(&VK_LCONTROL) && !self.keys.contains(&VK_RCONTROL) {
             self.press(VK_LCONTROL, out);
         }
-        self.press(vk, out);
+        if !self.keys.contains(&vk) {
+            self.press(vk, out);
+        }
     }
 
     fn text(text: &str, out: &mut Vec<InputEvent>) {
@@ -1602,6 +1604,29 @@ mod tests {
                 InputEvent::Key {
                     vk: 0x43,
                     down: false
+                },
+            ]
+        );
+
+        let mut repeated = InputMapper::default();
+        let out = repeated.translate(
+            &[
+                key(Key::ControlLeft, true, Modifiers::NONE),
+                key(Key::V, true, Modifiers::CTRL),
+                egui::Event::Paste("copied".into()),
+            ],
+            rect(),
+        );
+        assert_eq!(
+            out,
+            [
+                InputEvent::Key {
+                    vk: VK_LCONTROL,
+                    down: true
+                },
+                InputEvent::Key {
+                    vk: 0x56,
+                    down: true
                 },
             ]
         );
