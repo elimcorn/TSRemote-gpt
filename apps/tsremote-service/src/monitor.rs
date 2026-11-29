@@ -36,6 +36,7 @@ fn display_change_authorized(shared: &Shared, local_id: u64) -> bool {
 }
 
 /// A device change of the pinned virtual display driver.
+#[derive(Clone, Copy)]
 enum VirtualTask {
     Count(bool),
     Mode(u32, u32),
@@ -155,7 +156,7 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
                         .fetch_add(1, Ordering::SeqCst);
                 }
                 VirtualTask::Count(false) => {
-                    let _ = shared.session_virtual_monitors.fetch_update(
+                    let _ = shared.session_virtual_monitors.try_update(
                         Ordering::SeqCst,
                         Ordering::SeqCst,
                         |v| Some(v.saturating_sub(1)),

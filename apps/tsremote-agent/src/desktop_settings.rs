@@ -383,6 +383,7 @@ mod tests {
     fn power_can_be_disabled_even_when_display_recovery_is_unavailable() {
         let mut settings = DesktopSettings {
             lease: Err("display recovery is unavailable".into()),
+            topology: Err("display topology recovery is unavailable".into()),
             sleep: None,
             prevent_sleep: true,
             lock_on_end: false,
