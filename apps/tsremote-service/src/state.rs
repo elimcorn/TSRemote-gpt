@@ -159,6 +159,10 @@ pub(crate) struct Shared {
     /// Number of virtual monitors added during the active remote session(s),
     /// reclaimed automatically once the last viewer disconnects.
     pub session_virtual_monitors: AtomicU32,
+    /// Active virtual display device names last reported by the interactive desktop
+    /// agent (`None` until reported or after disconnect). Needed because Session 0
+    /// `EnumDisplayDevicesW` cannot observe interactive user displays.
+    pub host_virtual_displays: Mutex<Option<Vec<String>>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

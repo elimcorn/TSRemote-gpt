@@ -192,6 +192,7 @@ pub(crate) async fn handle_agent(
     }
     serve_agent(&shared, &mut reader, &mut writer, &peer, &expected).await;
     shared.agent_connected.store(false, Ordering::SeqCst);
+    *lock(&shared.host_virtual_displays) = None;
     shared.agent_gone.notify_waiters();
 }
 
@@ -396,6 +397,13 @@ async fn serve_agent(
                     }
                 }
                 Ok(AgentMessage::HostDisplayState { state }) => {
+                    let virtual_devices: Vec<String> = state
+                        .targets
+                        .iter()
+                        .filter(|target| target.active && target.is_virtual)
+                        .map(|target| target.device.clone())
+                        .collect();
+                    *lock(&shared.host_virtual_displays) = Some(virtual_devices);
                     let target = *lock(&shared.capture_target);
                     if let Some((local_id, _)) = target {
                         let manager = shared.manager.clone();

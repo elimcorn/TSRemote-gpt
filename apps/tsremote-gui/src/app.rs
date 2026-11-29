@@ -181,6 +181,40 @@ fn screen_events(
         .collect()
 }
 
+fn strip_hook_handled_events(
+    events: &mut Vec<egui::Event>,
+    hook_active: bool,
+    block_win_fallback: bool,
+) {
+    events.retain(|event| {
+        if hook_active
+            && matches!(
+                event,
+                egui::Event::Key { .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+                    | egui::Event::PasteImage(_)
+            )
+        {
+            return false;
+        }
+        if !hook_active
+            && block_win_fallback
+            && matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::SuperLeft | egui::Key::SuperRight,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        true
+    });
+}
+
 #[allow(dead_code)]
 fn paint_remote_picture(
     ui: &mut egui::Ui,
@@ -299,6 +333,10 @@ pub struct App {
     /// The remote picture as drawn.
     texture: Option<egui::TextureHandle>,
     shared_texture: Option<std::sync::Arc<std::sync::Mutex<Option<egui::TextureHandle>>>>,
+    picture_samples: Option<floating::PictureSamples>,
+    shared_picture_samples:
+        Option<std::sync::Arc<std::sync::Mutex<Option<floating::PictureSamples>>>>,
+    last_picture_layout: Option<(egui::Rect, egui::Rect)>,
     display_windows: Vec<display_windows::DisplayWindow>,
     selected_display: Option<u8>,
     borrowed_view: bool,
@@ -423,6 +461,9 @@ impl App {
             viewed: None,
             texture: None,
             shared_texture: None,
+            picture_samples: None,
+            shared_picture_samples: None,
+            last_picture_layout: None,
             display_windows: Vec::new(),
             selected_display: None,
             borrowed_view: false,
@@ -1019,9 +1060,11 @@ impl App {
                 let _ = self.keyboard.release();
             }
             self.raw_keyboard = false;
-            self.clipboard = None;
-            self.pending_clipboard = None;
-            let _ = self.backend.take_remote_clipboard();
+            if self.borrowed_view || !self.preferences.clipboard_sync {
+                self.clipboard = None;
+                self.pending_clipboard = None;
+                let _ = self.backend.take_remote_clipboard();
+            }
         }
     }
 
@@ -1046,6 +1089,9 @@ impl App {
         self.meter = RateMeter::default();
         self.texture = None;
         self.shared_texture = None;
+        self.picture_samples = None;
+        self.shared_picture_samples = None;
+        self.last_picture_layout = None;
         self.display_windows.clear();
         self.selected_display = None;
         self.display_detach_request = None;
@@ -1404,9 +1450,13 @@ impl App {
         if let Some(shared) = &self.shared_texture {
             self.texture = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
         }
+        if let Some(shared) = &self.shared_picture_samples {
+            self.picture_samples = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        }
         if let Some((picture_of, image)) = self.backend.take_picture()
             && picture_of == local_id
         {
+            self.picture_samples = floating::PictureSamples::from_image(&image);
             match &mut self.texture {
                 Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -1420,6 +1470,9 @@ impl App {
             self.recovery_requested = None;
             if let Some(shared) = &self.shared_texture {
                 *shared.lock().unwrap_or_else(|p| p.into_inner()) = self.texture.clone();
+            }
+            if let Some(shared) = &self.shared_picture_samples {
+                *shared.lock().unwrap_or_else(|p| p.into_inner()) = self.picture_samples.clone();
             }
         }
         if self
@@ -1462,6 +1515,7 @@ impl App {
             .zip(uv)
             .map(|(t, uv)| (t.id(), t.size_vec2() * uv.size()))
         else {
+            self.last_picture_layout = None;
             let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
             ui.painter().rect_filled(area, 0.0, Color32::BLACK);
             ui.painter().text(
@@ -1483,6 +1537,7 @@ impl App {
             self.control,
             uv.unwrap(),
         );
+        self.last_picture_layout = Some((visible, uv.unwrap()));
         let focused = ui.input(|i| i.focused);
         let picture_pressed = ui.input(|i| {
             i.pointer.any_pressed()
@@ -1495,7 +1550,10 @@ impl App {
         } else if picture_pressed && response.hovered() {
             self.keyboard_released = false;
             response.request_focus();
-        } else if !popup_open && !over_controls && !self.keyboard_released {
+        } else if !popup_open
+            && !self.keyboard_released
+            && (response.has_focus() || !ui.ctx().egui_wants_keyboard_input())
+        {
             response.request_focus();
         }
         let released = ui.input_mut(|input| {
@@ -1551,9 +1609,11 @@ impl App {
         }
         let mut keys = self.keyboard.take_events();
         let native_paste = self.keyboard.take_paste_request();
+        let hook_active = self.keyboard.is_active();
         let mut paste_blocked = false;
         if !keyboard {
             self.release_remote_input(local_id);
+            keys.clear();
         }
         if self.keyboard.failed() && keyboard && self.preferences.capture_system_shortcuts {
             // Keep ordinary typing usable when a Windows hook is unavailable.
@@ -1620,13 +1680,14 @@ impl App {
             // before this watcher exists. Explicit paste snapshots it and
             // queues text BEFORE the physical Ctrl+V/Shift+Insert, unless the
             // remote side just sent an update that hasn't settled locally yet.
-            if (native_paste || window_paste.is_some()) && self.pending_clipboard.is_none() {
+            if native_paste || window_paste.is_some() {
+                self.pending_clipboard = None;
                 if let Some(text) = window_paste {
                     if let Ok(text) = clipboard_text_for_paste(Some(text)) {
                         self.backend.send(Command::Clipboard { local_id, text });
                     }
                 } else {
-                    match watcher.snapshot() {
+                    match watcher.try_snapshot() {
                         Ok(Some(text)) => {
                             if let Ok(text) = clipboard_text_for_paste(Some(text)) {
                                 self.backend.send(Command::Clipboard { local_id, text });
@@ -1665,6 +1726,11 @@ impl App {
             && focused
             && (response.hovered() || response.dragged() || response.drag_stopped());
         let mut events = ui.input(|i| screen_events(&i.events, keyboard, pointer, visible));
+        strip_hook_handled_events(
+            &mut events,
+            hook_active,
+            self.preferences.capture_system_shortcuts,
+        );
         if raw {
             // Hook keys already carry modifiers; pointer events must not synthesize them again.
             for event in &mut events {
@@ -2465,5 +2531,33 @@ mod tests {
         assert_eq!(mode_for_resolution(&modes, 1920, 1080, 144), Some(modes[1]));
         assert_eq!(mode_for_resolution(&modes, 1280, 720, 144), Some(modes[2]));
         assert_eq!(mode_for_resolution(&modes, 3840, 2160, 60), None);
+    }
+
+    #[test]
+    fn hook_strips_duplicate_egui_keys_and_blocks_win_fallback() {
+        let win_down = egui::Event::Key {
+            key: egui::Key::SuperLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut fallback = vec![win_down.clone(), egui::Event::Text("v".into())];
+        strip_hook_handled_events(&mut fallback, false, true);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(fallback[0], egui::Event::Text(_)));
+
+        let mut hooked = vec![
+            win_down,
+            egui::Event::Copy,
+            egui::Event::Paste("clip".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("中文".into())),
+        ];
+        strip_hook_handled_events(&mut hooked, true, true);
+        assert_eq!(hooked.len(), 1);
+        assert!(matches!(
+            hooked[0],
+            egui::Event::Ime(egui::ImeEvent::Commit(_))
+        ));
     }
 }

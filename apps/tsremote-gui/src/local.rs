@@ -139,14 +139,12 @@ pub(super) fn stop_installed_service(exe: &Path) -> Result<String, String> {
     )
 }
 
-/// Stops the installed background so this computer cannot be controlled until
-/// the program is started again. Development instances are left alone.
-pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> {
+/// Stops any user/console-mode background daemon over its control pipe without
+/// triggering a Windows UAC administrator prompt.
+pub(crate) fn stop_user_background(instance: Option<&str>) {
     if instance.is_some() {
-        return Ok("隔离实例不修改 Windows 服务。".to_owned());
+        return;
     }
-    // First ask any running daemon (including user/console-mode services) to
-    // shut down cleanly over the local control pipe.
     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -167,6 +165,15 @@ pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> 
             }
         });
     }
+}
+
+/// Stops the installed background so this computer cannot be controlled until
+/// the program is started again. Development instances are left alone.
+pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> {
+    if instance.is_some() {
+        return Ok("隔离实例不修改 Windows 服务。".to_owned());
+    }
+    stop_user_background(instance);
     // If an installed Windows SCM service is still running, stop it via UAC.
     if let Ok(status) = tsremote_platform::service::query(tsremote_core::version::SERVICE_NAME)
         && matches!(

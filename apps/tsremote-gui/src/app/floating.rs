@@ -3,6 +3,100 @@ use super::control_center::{Icon, elapsed_text, menu_row};
 use super::*;
 
 const BALL: f32 = 48.0;
+const SAMPLE_GRID: usize = 16;
+
+#[derive(Clone)]
+pub(super) struct PictureSamples {
+    grid: [[u8; 3]; SAMPLE_GRID * SAMPLE_GRID],
+}
+
+impl PictureSamples {
+    pub(super) fn from_image(image: &egui::ColorImage) -> Option<Self> {
+        let [w, h] = image.size;
+        if w == 0 || h == 0 || image.pixels.is_empty() {
+            return None;
+        }
+        let mut grid = [[0u8; 3]; SAMPLE_GRID * SAMPLE_GRID];
+        for gy in 0..SAMPLE_GRID {
+            let py = ((gy * 2 + 1) * h / (SAMPLE_GRID * 2)).min(h - 1);
+            for gx in 0..SAMPLE_GRID {
+                let px = ((gx * 2 + 1) * w / (SAMPLE_GRID * 2)).min(w - 1);
+                let pixel = image.pixels[py * w + px];
+                grid[gy * SAMPLE_GRID + gx] = [pixel.r(), pixel.g(), pixel.b()];
+            }
+        }
+        Some(Self { grid })
+    }
+
+    pub(super) fn sample_under(
+        &self,
+        ball: egui::Rect,
+        layout: Option<(egui::Rect, egui::Rect)>,
+    ) -> [u8; 3] {
+        let Some((visible, uv)) = layout else {
+            return [24, 34, 48];
+        };
+        let overlap = ball.intersect(visible);
+        if overlap.width() <= 0.0
+            || overlap.height() <= 0.0
+            || visible.width() <= 0.0
+            || visible.height() <= 0.0
+        {
+            return [24, 34, 48];
+        }
+        let map_x = |x: f32| {
+            let t = ((x - visible.left()) / visible.width()).clamp(0.0, 1.0);
+            (uv.left() + t * uv.width()).clamp(0.0, 0.999)
+        };
+        let map_y = |y: f32| {
+            let t = ((y - visible.top()) / visible.height()).clamp(0.0, 1.0);
+            (uv.top() + t * uv.height()).clamp(0.0, 0.999)
+        };
+        let x0 =
+            ((map_x(overlap.left()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let x1 =
+            ((map_x(overlap.right()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let y0 =
+            ((map_y(overlap.top()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let y1 =
+            ((map_y(overlap.bottom()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                let [r, g, b] = self.grid[gy * SAMPLE_GRID + gx];
+                sr += u32::from(r);
+                sg += u32::from(g);
+                sb += u32::from(b);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return [24, 34, 48];
+        }
+        [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8]
+    }
+}
+
+fn rgb_luma(rgb: [u8; 3]) -> u32 {
+    (u32::from(rgb[0]) * 299 + u32::from(rgb[1]) * 587 + u32::from(rgb[2]) * 114) / 1000
+}
+
+pub(super) fn complementary_rgb(bg: [u8; 3]) -> [u8; 3] {
+    let comp = [255 - bg[0], 255 - bg[1], 255 - bg[2]];
+    let diff = u16::from(comp[0].abs_diff(bg[0]))
+        + u16::from(comp[1].abs_diff(bg[1]))
+        + u16::from(comp[2].abs_diff(bg[2]));
+    if diff < 120 {
+        // Near mid-gray, RGB inversion has low contrast; pick a crisp neutral opposite.
+        if rgb_luma(bg) < 128 {
+            [236, 240, 246]
+        } else {
+            [28, 34, 44]
+        }
+    } else {
+        comp
+    }
+}
 
 fn ball_bounds(screen: egui::Rect, position: egui::Pos2, reveal: bool) -> egui::Rect {
     let mut p = position;
@@ -48,7 +142,7 @@ impl App {
             let opacity = if reveal {
                 0.96
             } else {
-                self.preferences.overlay_opacity.min(0.28)
+                self.preferences.overlay_opacity.clamp(0.08, 1.0)
             };
             let area = egui::Area::new(egui::Id::unique((
                 "remote-floating-button",
@@ -62,20 +156,39 @@ impl App {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(BALL, BALL), egui::Sense::click_and_drag());
                 ui.set_opacity(opacity);
-                let [r, g, b, a] = self.preferences.overlay_color;
-                let alpha = ((a as f32 / 255.0) * (opacity.clamp(0.0, 1.0) * 255.0)).round() as u8;
-                let ball_color = Color32::from_rgba_unmultiplied(r, g, b, alpha);
+                let [r, g, b] = if self.preferences.overlay_color[..3] == [0, 0, 0] {
+                    let bg = self
+                        .picture_samples
+                        .as_ref()
+                        .map_or([24, 34, 48], |samples| {
+                            samples.sample_under(rect, self.last_picture_layout)
+                        });
+                    complementary_rgb(bg)
+                } else {
+                    let [r, g, b, _] = self.preferences.overlay_color;
+                    [r, g, b]
+                };
+                let ball_color = Color32::from_rgb(r, g, b);
+                let glyph_color = if rgb_luma([r, g, b]) < 128 {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(24, 34, 48)
+                };
+                let ring_color = Color32::from_rgba_unmultiplied(
+                    glyph_color.r(),
+                    glyph_color.g(),
+                    glyph_color.b(),
+                    120,
+                );
                 ui.painter().circle_filled(rect.center(), 22.0, ball_color);
+                ui.painter()
+                    .circle_stroke(rect.center(), 22.0, egui::Stroke::new(1.5, ring_color));
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "☰",
                     egui::FontId::proportional(24.0),
-                    if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114) / 1000 < 500 {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(24, 34, 48)
-                    },
+                    glyph_color,
                 );
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, "控制中心悬浮按钮")
@@ -359,5 +472,25 @@ mod tests {
             assert_eq!(rect.intersect(screen).width(), 16.0);
             assert!(screen.contains_rect(ball_bounds(screen, rect.min, true)));
         }
+    }
+
+    #[test]
+    fn complementary_ball_inverts_colors_and_avoids_mid_gray_blend() {
+        assert_eq!(complementary_rgb([0, 0, 0]), [255, 255, 255]);
+        assert_eq!(complementary_rgb([255, 255, 255]), [0, 0, 0]);
+        assert_eq!(complementary_rgb([30, 120, 230]), [225, 135, 25]);
+        assert_eq!(complementary_rgb([128, 128, 128]), [28, 34, 44]);
+        assert_eq!(complementary_rgb([120, 120, 120]), [236, 240, 246]);
+
+        let image = egui::ColorImage::filled([32, 32], Color32::from_rgb(10, 40, 200));
+        let samples = PictureSamples::from_image(&image).unwrap();
+        let visible = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let sampled = samples.sample_under(
+            egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(48.0, 48.0)),
+            Some((visible, uv)),
+        );
+        assert_eq!(sampled, [10, 40, 200]);
+        assert_eq!(complementary_rgb(sampled), [245, 215, 55]);
     }
 }

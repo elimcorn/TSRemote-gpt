@@ -118,6 +118,127 @@ impl PictureBuffer {
     }
 }
 
+const ADAPTIVE_TIERS: [u32; 6] = [2560, 1920, 1600, 1280, 960, 640];
+
+/// Caps transmitted frame width according to the requested bitrate so low-bitrate
+/// streams stay crisp and decode fast instead of sending blocky full-size frames.
+fn quality_max_width(requested_max_width: u32, bitrate_bps: u32) -> u32 {
+    if requested_max_width == 65_535 {
+        return requested_max_width;
+    }
+    let bitrate_cap = if bitrate_bps < 1_500_000 {
+        960
+    } else if bitrate_bps < 3_500_000 {
+        1280
+    } else if bitrate_bps < 6_500_000 {
+        1600
+    } else {
+        65_535
+    };
+    requested_max_width.min(bitrate_cap).max(320)
+}
+
+struct AdaptiveScale {
+    ceiling: u32,
+    current: u32,
+    ema_work_us: u64,
+    slow_streak: u8,
+    fast_streak: u16,
+    drops: u8,
+    last_change: Instant,
+}
+
+impl AdaptiveScale {
+    fn new(params: &Params) -> Self {
+        let ceiling = quality_max_width(params.max_width, params.bitrate);
+        Self {
+            ceiling,
+            current: ceiling,
+            ema_work_us: 0,
+            slow_streak: 0,
+            fast_streak: 0,
+            drops: 0,
+            last_change: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self, params: &Params) {
+        *self = Self::new(params);
+    }
+
+    fn max_width(&self) -> u32 {
+        self.current
+    }
+
+    fn record_drop(&mut self, now: Instant) {
+        self.drops = self.drops.saturating_add(1);
+        self.fast_streak = 0;
+        if self.drops >= 3 && now.duration_since(self.last_change) >= Duration::from_secs(2) {
+            self.step_down(now);
+        }
+    }
+
+    fn record_frame(&mut self, work_us: u64, interval_us: u64, now: Instant) {
+        if self.ceiling == 65_535 {
+            return;
+        }
+        self.ema_work_us = if self.ema_work_us == 0 {
+            work_us
+        } else {
+            (self.ema_work_us * 3 + work_us) / 4
+        };
+        if self.ema_work_us > interval_us * 5 / 4 {
+            self.slow_streak = self.slow_streak.saturating_add(1);
+            self.fast_streak = 0;
+            if self.slow_streak >= 6
+                && now.duration_since(self.last_change) >= Duration::from_secs(2)
+            {
+                self.step_down(now);
+            }
+        } else if self.ema_work_us < interval_us * 55 / 100 && self.drops == 0 {
+            self.slow_streak = 0;
+            self.fast_streak = self.fast_streak.saturating_add(1);
+            if self.fast_streak >= 30
+                && now.duration_since(self.last_change) >= Duration::from_secs(5)
+            {
+                self.step_up(now);
+            }
+        } else {
+            self.slow_streak = 0;
+            self.fast_streak = 0;
+        }
+    }
+
+    fn step_down(&mut self, now: Instant) {
+        if let Some(&next) = ADAPTIVE_TIERS.iter().find(|&&w| w < self.current) {
+            self.current = next.max(320);
+            self.ema_work_us = 0;
+            self.slow_streak = 0;
+            self.fast_streak = 0;
+            self.drops = 0;
+            self.last_change = now;
+        }
+    }
+
+    fn step_up(&mut self, now: Instant) {
+        if self.current >= self.ceiling {
+            return;
+        }
+        let next = ADAPTIVE_TIERS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&w| w > self.current && w < self.ceiling)
+            .unwrap_or(self.ceiling);
+        self.current = next.min(self.ceiling);
+        self.ema_work_us = 0;
+        self.slow_streak = 0;
+        self.fast_streak = 0;
+        self.drops = 0;
+        self.last_change = now;
+    }
+}
+
 /// Low-latency codecs may still hold a picture until later input arrives.
 /// After an independent picture, send two cached follow-ups even if DXGI
 /// reports no desktop changes; then an idle desktop can become idle again.
@@ -376,6 +497,7 @@ fn share(
     let started = Instant::now();
     let mut encoder: Option<H264Encoder> = None;
     let mut buffer = PictureBuffer::default();
+    let mut adaptive = AdaptiveScale::new(&params);
     let mut warmup = PictureWarmup::default();
     let mut force_keyframe = true;
     let mut next_frame = Instant::now();
@@ -406,6 +528,7 @@ fn share(
                     }
                     if wanted != params {
                         tracing::info!(?wanted, "screen sharing parameters changed");
+                        adaptive.reset(&wanted);
                     }
                     params = wanted;
                     if only_virtual
@@ -646,8 +769,13 @@ fn share(
             continue;
         }
         let interval = Duration::from_micros(1_000_000 / u64::from(params.fps));
-        next_frame = Instant::now() + interval;
+        next_frame = if now.saturating_duration_since(next_frame) > interval * 2 {
+            now + interval
+        } else {
+            next_frame + interval
+        };
 
+        let frame_start = Instant::now();
         let capturer = capturer.as_mut().expect("capture was opened above");
         let frame = capturer
             .capture(interval.min(MAX_CAPTURE_WAIT).as_millis().max(1) as u32)
@@ -670,7 +798,7 @@ fn share(
             let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
         }
         let old_size = buffer.size;
-        let fresh = buffer.update(frame, params.max_width);
+        let fresh = buffer.update(frame, adaptive.max_width());
         if let Some(previous) = buffer.recycled.take() {
             capturer.recycle_frame(previous);
         }
@@ -739,6 +867,7 @@ fn share(
                 Err(TrySendError::Full(_)) => {
                     // A transform may return several frames at once. If a
                     // frame cannot be queued, the next one must be an IDR.
+                    adaptive.record_drop(Instant::now());
                     force_keyframe = true;
                     break;
                 }
@@ -749,6 +878,11 @@ fn share(
                 tracing::info!("first picture sent");
             }
         }
+        adaptive.record_frame(
+            frame_start.elapsed().as_micros() as u64,
+            interval.as_micros() as u64,
+            Instant::now(),
+        );
     }
 }
 
@@ -1082,5 +1216,28 @@ mod tests {
             "pictures after sharing stopped"
         );
         assert!(lock_display(&display).is_none());
+    }
+
+    #[test]
+    fn quality_and_adaptive_scale_adjust_frame_size() {
+        assert_eq!(quality_max_width(1920, 8_000_000), 1920);
+        assert_eq!(quality_max_width(1920, 4_000_000), 1600);
+        assert_eq!(quality_max_width(1920, 2_000_000), 1280);
+        assert_eq!(quality_max_width(1920, 1_000_000), 960);
+        assert_eq!(quality_max_width(65_535, 1_000_000), 65_535);
+
+        let params = Params::of(&request(1920, 60, 8000));
+        let mut adaptive = AdaptiveScale::new(&params);
+        assert_eq!(adaptive.max_width(), 1920);
+        let t1 = adaptive.last_change + Duration::from_secs(3);
+        for _ in 0..6 {
+            adaptive.record_frame(40_000, 16_666, t1);
+        }
+        assert_eq!(adaptive.max_width(), 1600);
+        let t2 = t1 + Duration::from_secs(6);
+        for _ in 0..30 {
+            adaptive.record_frame(5_000, 16_666, t2);
+        }
+        assert_eq!(adaptive.max_width(), 1920);
     }
 }

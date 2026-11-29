@@ -420,7 +420,7 @@ impl H264Encoder {
         set_property(
             &api,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            VARIANT::from(15u32),
+            VARIANT::from(0u32),
             "real-time encoding complexity",
         );
         set_property(

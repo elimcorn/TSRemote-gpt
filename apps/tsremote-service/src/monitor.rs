@@ -42,6 +42,15 @@ enum VirtualTask {
     Mode(u32, u32),
 }
 
+fn has_active_virtual_display(shared: &Shared) -> bool {
+    if !tsremote_platform::virtual_display::active_display_names().is_empty() {
+        return true;
+    }
+    lock(&shared.host_virtual_displays)
+        .as_ref()
+        .is_some_and(|devices| !devices.is_empty())
+}
+
 async fn reclaim_session_virtual_monitors(shared: Arc<Shared>) {
     let count = shared.session_virtual_monitors.swap(0, Ordering::SeqCst);
     if count == 0 {
@@ -67,12 +76,23 @@ async fn reclaim_session_virtual_monitors(shared: Arc<Shared>) {
     }
     let result = tokio::task::spawn_blocking(move || {
         for _ in 0..count {
-            if tsremote_platform::virtual_display::active_display_names().is_empty() {
+            let active_in_gdi =
+                !tsremote_platform::virtual_display::active_display_names().is_empty();
+            if !active_in_gdi
+                && tsremote_platform::virtual_display::configured_monitor_count() == Some(0)
+            {
                 break;
             }
-            if let Err(err) = tsremote_platform::virtual_display::set_monitor_count(false) {
-                tracing::warn!(%err, "failed to reclaim session virtual display");
-                break;
+            match tsremote_platform::virtual_display::set_monitor_count(false) {
+                Ok(message) => {
+                    if message.contains("0 个") {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to reclaim session virtual display");
+                    break;
+                }
             }
         }
     })
@@ -102,8 +122,8 @@ async fn reclaim_session_virtual_monitors(shared: Arc<Shared>) {
 /// background (LocalSystem) rather than in the desktop agent: the agent is an
 /// ordinary user process and cannot restart a display device. The agent is
 /// asked to refresh its list twice, because Windows enumerates the new monitor
-/// asynchronously.
-async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: VirtualTask) {
+/// asynchronously. Returns `true` when the driver change succeeded.
+async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: VirtualTask) -> bool {
     use tsremote_protocol::message::{HostDisplayConfigure, VirtualDisplayInstallResult};
     let authorized = display_change_authorized(&shared, local_id);
     let result = if !authorized {
@@ -114,23 +134,26 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
     {
         Err("被控端已有一个虚拟屏任务，请稍后刷新。".to_owned())
     } else {
-        let before_count = tsremote_platform::virtual_display::active_display_names().len();
+        let before = tsremote_platform::virtual_display::active_display_names();
+        let gdi_visible_before = !before.is_empty();
+        let before_count = before.len();
         let result = tokio::task::spawn_blocking(move || match task {
             VirtualTask::Count(add) => {
                 let message = tsremote_platform::virtual_display::set_monitor_count(add)?;
-                if !add {
-                    // Verify Windows actually removed/disabled the virtual display.
+                if !add && gdi_visible_before {
+                    // Wait for GDI removal only when this process has user-session visibility.
                     let mut current = tsremote_platform::virtual_display::active_display_names();
+                    let removed_all = message.contains("0 个");
                     for _ in 0..8 {
-                        if (message.contains("0 个") && current.is_empty())
-                            || (!message.contains("0 个") && current.len() < before_count)
+                        if (removed_all && current.is_empty())
+                            || (!removed_all && current.len() < before_count)
                         {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(400));
                         current = tsremote_platform::virtual_display::active_display_names();
                     }
-                    if message.contains("0 个") && !current.is_empty() {
+                    if removed_all && !current.is_empty() {
                         return Err(format!(
                             "虚拟屏配置文件已更新，但 Windows 仍保留了虚拟显示设备（{}）；请检查设备管理器。",
                             current.join("、")
@@ -189,6 +212,7 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
         }
         result
     };
+    let ok = result.is_ok();
     let result = match result {
         Ok(reason) => VirtualDisplayInstallResult {
             ok: true,
@@ -203,6 +227,7 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
         .manager
         .send_virtual_display_install_result(local_id, result)
         .await;
+    ok
 }
 
 async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
@@ -477,21 +502,20 @@ pub(crate) async fn forward_session_events(
                             }
                             tsremote_protocol::message::HostDisplayAction::OnlyVirtual {
                                 enabled: true,
-                            } if tsremote_platform::virtual_display::active_display_names()
-                                .is_empty() =>
-                            {
+                            } if !has_active_virtual_display(&shared) => {
                                 let shared = shared.clone();
                                 tokio::spawn(async move {
-                                    configure_virtual_monitors(
+                                    if !configure_virtual_monitors(
                                         shared.clone(),
                                         local_id,
                                         VirtualTask::Count(true),
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        return;
+                                    }
                                     for _ in 0..10 {
-                                        if !tsremote_platform::virtual_display::active_display_names()
-                                            .is_empty()
-                                        {
+                                        if has_active_virtual_display(&shared) {
                                             break;
                                         }
                                         tokio::time::sleep(Duration::from_millis(400)).await;

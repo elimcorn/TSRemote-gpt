@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -25,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const UPDATE_HOOK: u32 = WM_APP + 23;
+const WAKE_VIEWER: u32 = WM_APP + 24;
 const MAX_QUEUED_EVENTS: usize = 512;
 const VK_F8: u16 = 0x77;
 const LOCAL_REPLAY_MARKER: usize = 0x5453_524b;
@@ -228,6 +230,7 @@ struct Shared {
     stopping: AtomicBool,
     process_id: u32,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    wake_pending: AtomicBool,
 }
 
 impl Shared {
@@ -235,6 +238,17 @@ impl Shared {
         let wake = self.wake.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(wake) = wake {
             wake();
+        }
+    }
+
+    fn post_wake(&self) {
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            let thread_id = self.thread_id.load(Ordering::Acquire);
+            if thread_id != 0 {
+                // SAFETY: this id belongs to our message thread, whose queue
+                // was created before publishing the id.
+                let _ = unsafe { PostThreadMessageW(thread_id, WAKE_VIEWER, WPARAM(0), LPARAM(0)) };
+            }
         }
     }
     fn set_installed(&self, installed: bool) {
@@ -291,6 +305,7 @@ impl KeyboardCapture {
             stopping: AtomicBool::new(false),
             process_id,
             wake: Mutex::new(None),
+            wake_pending: AtomicBool::new(false),
         });
         let state = shared.clone();
         let thread = std::thread::Builder::new()
@@ -442,9 +457,13 @@ fn update_hook(shared: &Shared, hook: &mut Option<HHOOK>) {
         .unwrap_or_else(|p| p.into_inner())
         .accepting;
     if requested && hook.is_none() {
+        // SAFETY: querying our executable module handle has no preconditions.
+        let module = unsafe { GetModuleHandleW(None) }
+            .map(|h| HINSTANCE(h.0))
+            .ok();
         // SAFETY: the callback has system ABI, stays loaded for this thread's
         // lifetime, and this dedicated thread pumps the required messages.
-        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) } {
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) } {
             Ok(value) => {
                 *hook = Some(value);
                 shared.set_installed(true);
@@ -486,6 +505,9 @@ fn message_thread(shared: Arc<Shared>) {
         }
         if message.message == UPDATE_HOOK {
             update_hook(&shared, &mut hook);
+        } else if message.message == WAKE_VIEWER {
+            shared.wake_pending.store(false, Ordering::Release);
+            shared.wake_viewer();
         }
     }
     if !shared.stopping.load(Ordering::Acquire) {
@@ -595,6 +617,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                         // focus. The viewer whose picture lost focus disarms
                         // itself on its next frame.
                         state.owner_window = foreground;
+                    } else if foreground == 0 {
+                        // Transient focus transition (window activation or IME
+                        // handoff): let the event pass without tearing down
+                        // capture on the next key.
+                        return false;
                     } else {
                         // Another program is in front. Pause capture without
                         // latching the F8 disarm state, so returning to the
@@ -602,7 +629,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                         state.deactivate(false);
                         drop(state);
                         shared.update();
-                        shared.wake_viewer();
+                        shared.post_wake();
                         return false;
                     }
                 }
@@ -639,7 +666,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     shared.update();
                 }
                 if suppress || disarmed {
-                    shared.wake_viewer();
+                    shared.post_wake();
                 }
                 suppress
             });
@@ -982,6 +1009,7 @@ mod tests {
                 stopping: AtomicBool::new(false),
                 process_id: 0,
                 wake: Mutex::new(None),
+                wake_pending: AtomicBool::new(false),
             }),
             thread: None,
         };
@@ -1149,6 +1177,7 @@ mod tests {
                 stopping: AtomicBool::new(false),
                 process_id: 0,
                 wake: Mutex::new(None),
+                wake_pending: AtomicBool::new(false),
             }),
             thread: None,
         };

@@ -43,14 +43,18 @@ struct Open(HWND);
 
 impl Open {
     fn try_new() -> Result<Self> {
-        Self::open_clipboard(1)
+        Self::open_clipboard(1, OPEN_RETRY)
+    }
+
+    fn fast() -> Result<Self> {
+        Self::open_clipboard(2, Duration::from_millis(5))
     }
 
     fn new() -> Result<Self> {
-        Self::open_clipboard(OPEN_ATTEMPTS)
+        Self::open_clipboard(OPEN_ATTEMPTS, OPEN_RETRY)
     }
 
-    fn open_clipboard(attempts: u32) -> Result<Self> {
+    fn open_clipboard(attempts: u32, retry_delay: Duration) -> Result<Self> {
         // EmptyClipboard assigns ownership to the HWND passed to
         // OpenClipboard. NULL ownership can make SetClipboardData fail and
         // also lets independent OpenClipboard(NULL) callers share one lock.
@@ -75,7 +79,7 @@ impl Open {
         let mut last = None;
         for attempt in 0..attempts {
             if attempt > 0 {
-                std::thread::sleep(OPEN_RETRY);
+                std::thread::sleep(retry_delay);
             }
             // SAFETY: this thread owns the live message-only window.
             match unsafe { OpenClipboard(Some(owner)) } {
@@ -250,8 +254,17 @@ impl TextWatcher {
     /// focus, even when no sequence change was observed by this watcher.
     /// Unlike polling, this may briefly retry a busy clipboard.
     pub fn snapshot(&mut self) -> Result<Option<String>> {
+        self.snapshot_with(Open::new)
+    }
+
+    /// Fast snapshot for interactive GUI paste so the paint loop never stalls.
+    pub fn try_snapshot(&mut self) -> Result<Option<String>> {
+        self.snapshot_with(Open::fast)
+    }
+
+    fn snapshot_with(&mut self, open: fn() -> Result<Open>) -> Result<Option<String>> {
         let seen = sequence();
-        let text = read_text_with(self.max_bytes, Open::new)?;
+        let text = read_text_with(self.max_bytes, open)?;
         // A writer may replace the clipboard as soon as our read closes it.
         // Keeping the earlier sequence makes that replacement observable.
         self.seen = seen;

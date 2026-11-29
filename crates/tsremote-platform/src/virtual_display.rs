@@ -283,6 +283,47 @@ pub fn active_display_names() -> Vec<String> {
     names
 }
 
+fn parse_monitor_count_xml(xml: &str) -> Option<u32> {
+    let monitors = xml
+        .split_once("<monitors>")
+        .and_then(|(_, rest)| rest.split_once("</monitors>"))
+        .map(|(inner, _)| inner)?;
+    let count = monitors
+        .split_once("<count>")
+        .and_then(|(_, rest)| rest.split_once("</count>"))
+        .map(|(inner, _)| inner.trim())?;
+    count.parse().ok()
+}
+
+/// Reads the configured virtual monitor count from `vdd_settings.xml` on disk.
+/// Used as a Session-0 fallback when GDI display enumeration cannot see user desktops.
+pub fn configured_monitor_count() -> Option<u32> {
+    let mut candidates = Vec::new();
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        candidates.push(
+            PathBuf::from(program_data)
+                .join("TSRemote")
+                .join("VirtualDisplayDriver")
+                .join("vdd_settings.xml"),
+        );
+    }
+    if let Ok(system_drive) = std::env::var("SystemDrive") {
+        candidates.push(
+            PathBuf::from(format!("{system_drive}\\"))
+                .join("VirtualDisplayDriver")
+                .join("vdd_settings.xml"),
+        );
+    }
+    for path in candidates {
+        if let Ok(xml) = std::fs::read_to_string(&path)
+            && let Some(count) = parse_monitor_count_xml(&xml)
+        {
+            return Some(count);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +359,15 @@ mod tests {
         // Windows PowerShell reads it the same on every code page.
         assert!(MONITORS_SCRIPT.is_ascii());
         assert_eq!(MAX_VIRTUAL_MONITORS, 4);
+    }
+
+    #[test]
+    fn parses_configured_monitor_count_from_vdd_settings_xml() {
+        let xml = "<vdd_settings><monitors><count> 2 </count></monitors></vdd_settings>";
+        assert_eq!(parse_monitor_count_xml(xml), Some(2));
+        assert_eq!(
+            parse_monitor_count_xml("<vdd_settings><monitors/></vdd_settings>"),
+            None
+        );
     }
 }
