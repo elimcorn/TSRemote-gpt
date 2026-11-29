@@ -77,6 +77,10 @@ impl PictureSamples {
     }
 }
 
+fn rgb_luma(rgb: [u8; 3]) -> u32 {
+    (u32::from(rgb[0]) * 299 + u32::from(rgb[1]) * 587 + u32::from(rgb[2]) * 114) / 1000
+}
+
 pub(super) fn complementary_rgb(bg: [u8; 3]) -> [u8; 3] {
     let comp = [255 - bg[0], 255 - bg[1], 255 - bg[2]];
     let diff = u16::from(comp[0].abs_diff(bg[0]))
@@ -84,9 +88,7 @@ pub(super) fn complementary_rgb(bg: [u8; 3]) -> [u8; 3] {
         + u16::from(comp[2].abs_diff(bg[2]));
     if diff < 120 {
         // Near mid-gray, RGB inversion has low contrast; pick a crisp neutral opposite.
-        let luma =
-            (u16::from(bg[0]) * 299 + u16::from(bg[1]) * 587 + u16::from(bg[2]) * 114) / 1000;
-        if luma < 128 {
+        if rgb_luma(bg) < 128 {
             [236, 240, 246]
         } else {
             [28, 34, 44]
@@ -167,10 +169,7 @@ impl App {
                     [r, g, b]
                 };
                 let ball_color = Color32::from_rgb(r, g, b);
-                let glyph_color = if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114)
-                    / 1000
-                    < 128
-                {
+                let glyph_color = if rgb_luma([r, g, b]) < 128 {
                     Color32::WHITE
                 } else {
                     Color32::from_rgb(24, 34, 48)
