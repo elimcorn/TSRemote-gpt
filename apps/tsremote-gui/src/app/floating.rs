@@ -52,14 +52,14 @@ impl PictureSamples {
             let t = ((y - visible.top()) / visible.height()).clamp(0.0, 1.0);
             (uv.top() + t * uv.height()).clamp(0.0, 0.999)
         };
-        let x0 = ((map_x(overlap.left()) * SAMPLE_GRID as f32).floor() as usize)
-            .min(SAMPLE_GRID - 1);
-        let x1 = ((map_x(overlap.right()) * SAMPLE_GRID as f32).floor() as usize)
-            .min(SAMPLE_GRID - 1);
-        let y0 = ((map_y(overlap.top()) * SAMPLE_GRID as f32).floor() as usize)
-            .min(SAMPLE_GRID - 1);
-        let y1 = ((map_y(overlap.bottom()) * SAMPLE_GRID as f32).floor() as usize)
-            .min(SAMPLE_GRID - 1);
+        let x0 =
+            ((map_x(overlap.left()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let x1 =
+            ((map_x(overlap.right()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let y0 =
+            ((map_y(overlap.top()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
+        let y1 =
+            ((map_y(overlap.bottom()) * SAMPLE_GRID as f32).floor() as usize).min(SAMPLE_GRID - 1);
         let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
         for gy in y0..=y1 {
             for gx in x0..=x1 {
@@ -84,8 +84,8 @@ pub(super) fn complementary_rgb(bg: [u8; 3]) -> [u8; 3] {
         + u16::from(comp[2].abs_diff(bg[2]));
     if diff < 120 {
         // Near mid-gray, RGB inversion has low contrast; pick a crisp neutral opposite.
-        let luma = (u16::from(bg[0]) * 299 + u16::from(bg[1]) * 587 + u16::from(bg[2]) * 114)
-            / 1000;
+        let luma =
+            (u16::from(bg[0]) * 299 + u16::from(bg[1]) * 587 + u16::from(bg[2]) * 114) / 1000;
         if luma < 128 {
             [236, 240, 246]
         } else {
@@ -167,13 +167,14 @@ impl App {
                     [r, g, b]
                 };
                 let ball_color = Color32::from_rgb(r, g, b);
-                let glyph_color =
-                    if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114) / 1000 < 128
-                    {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(24, 34, 48)
-                    };
+                let glyph_color = if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114)
+                    / 1000
+                    < 128
+                {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(24, 34, 48)
+                };
                 let ring_color = Color32::from_rgba_unmultiplied(
                     glyph_color.r(),
                     glyph_color.g(),
